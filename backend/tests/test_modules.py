@@ -1,3 +1,4 @@
+import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
 
@@ -43,7 +44,25 @@ def test_price_rules():
     inelastic = pricing.recommend(10, 6, 10, -0.5, demand=100, stock=50)
     assert elastic["recommended_price"] < 10 < inelastic["recommended_price"]
     assert elastic["recommended_price"] >= 6 / (1 - pricing.MARGIN_FLOOR) - 0.01
-    assert pricing.recommend(10, 6, 10, -2, demand=100, stock=500)["mode"] == "clearance"
+    assert pricing.recommend(10, 6, 10, -2, demand=100, stock=500, clearance=True)["mode"] == "clearance"
+
+
+def test_surplus_is_judged_against_the_products_usual_stock():
+    month = 14 * 10 / 30  # units sold in 14 days, when 10 units last 30 days
+    assert not pricing.is_surplus(10, month, usual=30)  # a shop that always holds a month
+    assert pricing.is_surplus(10, month, usual=12)      # the same stock, far above normal
+    assert not pricing.is_surplus(10, 20, usual=2)      # will sell within the period anyway
+    assert pricing.is_surplus(100, 5, usual=300)        # dead stock, even if it always was
+    assert pricing.is_surplus(10, 0, usual=30) and not pricing.is_surplus(0, 0, usual=30)
+
+
+def test_usual_cover_from_history():
+    days = pd.date_range("2025-01-01", periods=100)
+    sales = pd.DataFrame([
+        {"sale_date": d.date(), "store_id": s, "product_id": "A", "inventory_level": 305, "units_sold": 5}
+        for d in days for s in ["S1", "S2"]
+    ])
+    assert pricing.usual_cover(sales)["A"] == pytest.approx(60)
 
 
 def test_news_refresh_and_adjustment(client, monkeypatch):

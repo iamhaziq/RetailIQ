@@ -117,7 +117,8 @@ export default function PricingPage({ role }) {
           </div>
           <p className="footnote">
             Limits: at least {rules.margin_floor * 100}% margin, at most {rules.max_change * 100}% change,
-            within {rules.competitor_band * 100}% of the competitor. Unit cost comes from your data, or is assumed
+            within {rules.competitor_band * 100}% of the competitor. Clearance is for stock that would last more
+            than {rules.surplus_multiple} times as long as usual for that product, or over {rules.dead_stock_days} days. Unit cost comes from your data, or is assumed
             to be 60% of price if the file had none. Gains are model estimates. Accepting records your decision; it does not change any price.
           </p>
         </section>

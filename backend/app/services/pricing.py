@@ -13,7 +13,8 @@ from . import forecast
 MARGIN_FLOOR = 0.25      # keep at least this share of the price as profit
 MAX_CHANGE = 0.20        # never move a price further than this in one step
 COMPETITOR_BAND = 0.15   # stay this close to the competitor's price
-CLEARANCE_COVER = 1.2    # stock above this multiple of forecast demand is surplus
+SURPLUS_MULTIPLE = 2     # stock lasting this many times longer than usual is surplus
+DEAD_STOCK_DAYS = 180    # stock lasting longer than this is surplus, usual or not
 HORIZON = 14
 
 
@@ -84,12 +85,46 @@ def estimate(sales: pd.DataFrame) -> list[dict]:
     return results
 
 
-def recommend(price, cost, competitor, elasticity, demand, stock) -> dict:
+def usual_cover(sales: pd.DataFrame) -> dict[str, float]:
+    """How many days each product's stock normally lasts, over the last year of data.
+
+    Each day's closing stock is set against the sales of the next HORIZON days, the
+    same way current stock is set against the forecast.
+    """
+    days = pd.date_range(sales["sale_date"].min(), sales["sale_date"].max())
+    frame = sales.assign(
+        sale_date=pd.to_datetime(sales["sale_date"]),
+        left=(sales["inventory_level"] - sales["units_sold"]).clip(lower=0),
+    )
+
+    def by_product(name, fill):
+        wide = frame.pivot(index="sale_date", columns=["product_id", "store_id"], values=name)
+        return fill(wide.reindex(days)).T.groupby(level="product_id").sum().T
+
+    left = by_product("left", lambda w: w.ffill())
+    sold = by_product("units_sold", lambda w: w.fillna(0))
+    next_sales = sold.rolling(HORIZON).sum().shift(-HORIZON)
+    cover = (left / (next_sales / HORIZON)).iloc[-365:]
+    return cover.median().dropna().to_dict()
+
+
+def is_surplus(stock: float, demand: float, usual: float) -> bool:
+    """Whether stock is far above what this shop normally keeps of the product.
+
+    Shops differ: a week is normal for milk and two months for furniture, so the
+    product's own history sets the level.
+    """
+    if stock <= demand:
+        return False  # it should sell within the forecast period anyway
+    cover = stock / demand * HORIZON if demand > 0 else np.inf
+    return cover > DEAD_STOCK_DAYS or cover > usual * SURPLUS_MULTIPLE
+
+
+def recommend(price, cost, competitor, elasticity, demand, stock, clearance=False) -> dict:
     """Try every price in the allowed range and keep the best one.
 
     Demand follows the fitted curve: demand * (new price / price) ** elasticity.
     """
-    clearance = stock > demand * CLEARANCE_COVER
     floor = cost * 1.05 if clearance else cost / (1 - MARGIN_FLOOR)
     low = max(floor, price * (1 - MAX_CHANGE), competitor * (1 - COMPETITOR_BAND))
     high = min(price * (1 + MAX_CHANGE), competitor * (1 + COMPETITOR_BAND))
@@ -134,6 +169,7 @@ def run(session: Session) -> None:
         raise PricingError("Train the forecast first: prices are based on forecast demand.")
 
     elasticity = {r["category"]: r["baseline"]["value"] for r in estimate(sales)}
+    usual = usual_cover(sales)
     latest = sales.sort_values("sale_date").groupby(["store_id", "product_id"]).tail(1)
     competitor = latest.groupby("product_id")["competitor_price"].mean()
 
@@ -150,10 +186,18 @@ def run(session: Session) -> None:
         # A positive or missing elasticity gives no sensible basis for a price.
         if e is None or e >= 0 or p.product_id not in demand or p.product_id not in competitor:
             continue
+        units = demand[p.product_id] * factors.get(p.category, 1)
+        # With no history to compare against, only dead stock counts as surplus.
+        normal = usual.get(p.product_id, np.inf)
+        clearance = is_surplus(p.current_stock, units, normal)
         result = recommend(
             p.current_price, p.unit_cost, float(competitor[p.product_id]), e,
-            demand[p.product_id] * factors.get(p.category, 1), p.current_stock,
+            units, p.current_stock, clearance,
         )
+        if clearance and units > 0:
+            reason = f"Stock for about {p.current_stock / units * HORIZON:.0f} days"
+            reason += f"; usually {normal:.0f}." if np.isfinite(normal) else "."
+            result["note"] = f"{reason} {result['note']}".strip()
         rows.append({
             "product_id": p.product_id, "generated_at": now, "current_price": p.current_price,
             "competitor_price": round(float(competitor[p.product_id]), 2), "elasticity": e,

@@ -36,7 +36,8 @@ CATEGORY = {"type": "STRING", "description": "Product category. Leave out for al
 TOOLS = [
     _tool("get_forecast", "Expected units sold by category, and model accuracy.",
           days={"type": "INTEGER", "description": "7, 14 or 28"}, category=CATEGORY),
-    _tool("get_reorder", "Items at risk of running out, with order quantities.",
+    _tool("get_reorder", "Items at risk of running out, with order quantities. "
+          "available is stock on the shelf plus on_order, the units ordered but not yet delivered.",
           lead_time={"type": "INTEGER", "description": "Supplier lead time in days, 1 to 21"}, category=CATEGORY),
     _tool("get_pricing", "Elasticity per category and recommended price changes.", category=CATEGORY),
     _tool("get_news", "Recent market news with impact ratings, and the manager's forecast adjustments.",

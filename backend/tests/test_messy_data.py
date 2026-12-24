@@ -59,3 +59,56 @@ def test_reorder_keeps_unsold_items_and_drops_discontinued_ones():
         rows = {r["product_id"]: r for r in forecast.reorder(session, 5)}
         assert set(rows) == {"live", "out"}
         assert rows["out"]["available"] == 0 and rows["out"]["status"] == "Stockout risk"
+
+
+def deliveries(delay, order=lambda d, rng: int(rng.integers(20, 60)) if d % 3 == 0 else 0, days=150, lost=0):
+    """Stock movements for one item whose orders reach the shelf `delay` days later."""
+    rng = np.random.default_rng(1)
+    stock, orders, rows = 500, [], []
+    for d in range(days):
+        stock += max(0, orders[d - delay] - lost) if d >= delay and orders[d - delay] else 0
+        sold = min(stock, int(rng.integers(8, 18)))
+        orders.append(order(d, rng))
+        rows.append((d, "S1", "A", sold, stock, orders[-1]))
+        stock -= sold
+    return sales(rows), orders
+
+
+def waiting(frame, lead_time):
+    return forecast.on_order(frame, lead_time)[("S1", "A")]
+
+
+def test_orders_on_their_way_are_counted_once():
+    for delay in [1, 5, 10]:
+        frame, orders = deliveries(delay)
+        for lead_time in [1, 5, 14]:  # the stock movements decide, not the chosen lead time
+            assert waiting(frame, lead_time) == sum(orders[-delay:])
+    frame, orders = deliveries(5, lost=1)  # deliveries one unit short
+    assert waiting(frame, 14) == sum(orders[-5:])
+
+
+def test_unclear_deliveries_use_the_lead_time():
+    frame, orders = deliveries(5, order=lambda d, rng: 12)  # identical every day
+    assert waiting(frame, 5) == 5 * 12
+    frame, orders = deliveries(5, days=20)  # too short to tell
+    assert waiting(frame, 3) == sum(orders[-3:])
+
+
+def test_reorder_does_not_repeat_an_order_already_placed():
+    # Orders arrive after 5 days; a large one was placed 2 days before the data ends.
+    rng = np.random.default_rng(3)
+    lines, stock, orders = [",".join(importer.COLUMNS)], 100, []
+    for d in range(DAYS):
+        stock += orders[d - 5] if d >= 5 else 0
+        orders.append(300 if d == DAYS - 3 else 0 if d > DAYS - 12 else int(rng.integers(50, 90)) if d % 7 == 0 else 0)
+        sold = min(stock, 10)
+        lines.append(f"{START + timedelta(d)},S1,A,Food,N,{stock},{sold},{orders[-1]},10,0,10,Sunny,0,Winter")
+        stock -= sold
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        importer.load(session, importer.parse("\n".join(lines).encode()))
+        forecast.run(session)
+        row = forecast.reorder(session, 5)[0]
+    assert row["on_order"] == 300 and row["available"] == stock + 300
+    assert row["status"] == "OK" and row["order_quantity"] == 0

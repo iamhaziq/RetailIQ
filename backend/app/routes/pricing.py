@@ -33,6 +33,7 @@ def read(session: Session = Depends(get_session)):
         "rules": {
             "margin_floor": pricing.MARGIN_FLOOR, "max_change": pricing.MAX_CHANGE,
             "competitor_band": pricing.COMPETITOR_BAND, "days": pricing.HORIZON,
+            "surplus_multiple": pricing.SURPLUS_MULTIPLE, "dead_stock_days": pricing.DEAD_STOCK_DAYS,
         },
     }
 

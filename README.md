@@ -96,6 +96,10 @@ tested that way the error is 26% to 32%, because the sample prices change every 
 
 - A CSV without the optional `Unit Cost` column has cost assumed to be 60% of price, which
   strongly affects recommended prices.
+- Stock counts as surplus, and goes to clearance, when it would last over twice as long as usual for
+  that product, or over 180 days. A shop that has always held too much is only caught by the second rule.
+- Orders still on their way are worked out from stock movements, because the CSV has no arrival dates.
+  Where those are unclear, orders are assumed to take the supplier lead time chosen on the page.
 - Forecasts leave out weather, which is not known in advance.
 - News ratings are made by AI from headlines only.
 - Meant to run on your own computer. It has no HTTPS, password reset or database migrations.

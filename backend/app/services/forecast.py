@@ -7,7 +7,7 @@ last one seen. Weather is left out because it is not known in advance.
 """
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import lightgbm as lgb
 import numpy as np
@@ -369,6 +369,45 @@ def adjustment_factors(session: Session) -> dict[str, float]:
 
 
 REVIEW_DAYS = 7  # how much demand one order should cover beyond the lead time
+MAX_DELIVERY = 28  # longest delivery time looked for in the stock movements, in days
+DELIVERY_HISTORY = 180  # days of stock movements used to find it
+
+
+def on_order(history: pd.DataFrame, lead_time: int) -> dict[tuple[str, str], int]:
+    """Units ordered but not yet in stock, as of each item's last row.
+
+    The file has order dates but not arrival dates. Arrivals show up as stock rising
+    by more than sales explain, so the delivery time is the delay that best lines
+    orders up with those rises. Where the data does not settle it, orders are taken
+    to need the supplier lead time.
+    """
+    history = history.assign(sale_date=pd.to_datetime(history["sale_date"]))
+    days = pd.date_range(history["sale_date"].min(), history["sale_date"].max())
+    wide = {
+        name: history.pivot(index="sale_date", columns=SERIES, values=name).reindex(days).astype(float)
+        for name in ["inventory_level", "units_sold", "units_ordered"]
+    }
+    left = (wide["inventory_level"] - wide["units_sold"]).clip(lower=0).ffill().shift(1)
+    received = (wide["inventory_level"] - left).clip(lower=0).to_numpy()[MAX_DELIVERY:]
+    ordered = wide["units_ordered"].fillna(0).to_numpy()
+
+    delays = np.arange(1, MAX_DELIVERY + 1)
+    # How badly orders placed `delay` days earlier explain what arrived.
+    miss = np.array([
+        np.nansum(np.abs(received - ordered[MAX_DELIVERY - d: len(ordered) - d]), axis=0) for d in delays
+    ]) if len(received) else np.zeros((len(delays), ordered.shape[1]))
+    arrived = np.nansum(received, axis=0)
+
+    waiting = {}
+    for i, key in enumerate(wide["units_ordered"].columns):
+        delay = lead_time
+        if arrived[i] > 0 and miss[:, i].min() <= arrived[i] / 2:
+            # Steady orders fit several delays equally well; prefer the stated lead time.
+            fits = delays[miss[:, i] <= miss[:, i].min() + arrived[i] * 0.05]
+            delay = fits[np.abs(fits - lead_time).argmin()]
+        last = np.flatnonzero(wide["inventory_level"].iloc[:, i].notna())[-1]
+        waiting[key] = int(ordered[max(0, last + 1 - delay): last + 1, i].sum())
+    return waiting
 
 
 def reorder(session: Session, lead_time: int, category=None, product_id=None, store_id=None) -> list[dict]:
@@ -385,7 +424,7 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
     query = (
         select(
             SalesRecord.store_id, SalesRecord.product_id, Product.category,
-            SalesRecord.inventory_level, SalesRecord.units_sold, SalesRecord.units_ordered,
+            SalesRecord.inventory_level, SalesRecord.units_sold,
         )
         .join(Product, Product.product_id == SalesRecord.product_id)
         .join(last_row, and_(
@@ -394,11 +433,21 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
             last_row.c.day == SalesRecord.sale_date,
         ))
     )
+    columns = ["sale_date", *SERIES, "inventory_level", "units_sold", "units_ordered"]
+    movements = (
+        select(*(getattr(SalesRecord, c) for c in columns))
+        .join(Product, Product.product_id == SalesRecord.product_id)
+        .where(SalesRecord.sale_date > latest.data_through - timedelta(days=MAX_DELIVERY + DELIVERY_HISTORY))
+    )
     for column, value in [
         (Product.category, category), (SalesRecord.product_id, product_id), (SalesRecord.store_id, store_id),
     ]:
         if value:
-            query = query.where(column == value)
+            query, movements = query.where(column == value), movements.where(column == value)
+    history = pd.DataFrame(session.execute(movements).all(), columns=columns)
+    if history.empty:
+        return []
+    waiting = on_order(history, lead_time)
 
     ahead = {}
     for f in session.scalars(select(Forecast).order_by(Forecast.day_ahead)):
@@ -416,15 +465,16 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
 
     factors = adjustment_factors(session)
     rows = []
-    for store, product, group, inventory, sold, ordered in session.execute(query):
+    for store, product, group, inventory, sold in session.execute(query):
         days = ahead.get((store, product))
         if not days:
             continue
         factor = factors.get(group, 1.0)
         model_demand = sum(p50 for p50, _ in days[:lead_time])
         days = [(p50 * factor, p90 * factor) for p50, p90 in days]
-        # Stock left after its last row, plus what was ordered that day.
-        available = max(0, inventory - sold) + ordered
+        # Stock left after its last row, plus every order still on its way.
+        coming = waiting.get((store, product), 0)
+        available = max(0, inventory - sold) + coming
         expected, reorder_point = need(days[:lead_time])
         target = need(days[: lead_time + REVIEW_DAYS])[1]
         if available < expected:
@@ -439,6 +489,7 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
             "product_id": product,
             "category": group,
             "available": available,
+            "on_order": coming,
             "lead_time_demand": round(expected),
             "model_lead_time_demand": round(model_demand),
             "adjustment_percent": round((factor - 1) * 100, 1),

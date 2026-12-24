@@ -54,7 +54,7 @@ export default function ReorderTable({ filters, version }) {
         <table>
           <thead>
             <tr>
-              <th>Product</th><th className="left">Store</th><th className="left">Status</th><th>Stock</th><th>Days of cover</th>
+              <th>Product</th><th className="left">Store</th><th className="left">Status</th><th>Stock</th><th>On order</th><th>Days of cover</th>
               <th>Reorder point</th><th>Order quantity</th>
             </tr>
           </thead>
@@ -64,7 +64,8 @@ export default function ReorderTable({ filters, version }) {
                 <td className="strong">{r.product_id}<span className="sub">{r.category}</span></td>
                 <td className="left">{r.store_id}</td>
                 <td className="left"><span className={`badge ${TONE[r.status]}`}>{r.status}</span></td>
-                <td>{r.available}</td>
+                <td>{r.available - r.on_order}</td>
+                <td>{r.on_order || "–"}</td>
                 <td>{r.days_of_cover ?? "–"}</td>
                 <td>{r.reorder_point}</td>
                 <td className="strong">{r.order_quantity || "–"}</td>
@@ -77,8 +78,8 @@ export default function ReorderTable({ filters, version }) {
         <button className="ghost small" onClick={() => setShowAll((v) => !v)}>{showAll ? "Show fewer" : `Show all ${rows.length}`}</button>
       )}
       <p className="footnote">
-        Stock includes orders placed on the last day of data. Each order covers the lead time plus 7 days,
-        with a safety buffer.
+        On order is what has been ordered but has not reached stock yet, worked out from your stock movements.
+        It counts towards days of cover. Each order covers the lead time plus 7 days, with a safety buffer.
       </p>
     </section>
   );
