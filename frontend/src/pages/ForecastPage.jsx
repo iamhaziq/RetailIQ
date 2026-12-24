@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import {
-  Area, CartesianGrid, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis,
+  Area, CartesianGrid, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { getForecast, request, trainForecast } from "../api.js";
 import { downloadCsv } from "../csv.js";
 import ReorderTable from "./ReorderTable.jsx";
 import { can } from "../roles.js";
+import { Empty, ErrorAlert, Icon, Loading, PageHeader } from "../ui.jsx";
 
 const percent = (value) => `${(value * 100).toFixed(1)}%`;
 const count = (value) => Math.round(value).toLocaleString("en-US");
@@ -26,12 +27,12 @@ function Select({ label, value, onChange, options, all }) {
   );
 }
 
-function Tile({ label, value, note }) {
+function Tile({ label, value, note, featured }) {
   return (
-    <div className="card tile">
-      <span className="muted">{label}</span>
+    <div className={featured ? "card tile featured" : "card tile"}>
+      <span className="tile-label">{label}</span>
       <strong>{value}</strong>
-      <span className="muted">{note}</span>
+      <span className="tile-note">{note}</span>
     </div>
   );
 }
@@ -115,22 +116,20 @@ export default function ForecastPage({ role }) {
   const optional = (value) => (value == null ? "–" : percent(value));
 
   return (
-    <main>
-      <header>
-        <div>
-          <h1>Demand forecast</h1>
-          {run && <p className="muted">Sales data up to {shortDate(run.data_through)} {run.data_through.slice(0, 4)}</p>}
-        </div>
+    <main className="page">
+      <PageHeader title="Demand forecast"
+        subtitle={run && `Sales data up to ${shortDate(run.data_through)} ${run.data_through.slice(0, 4)}`}>
         {can.trainForecast(role) && (
-          <button onClick={train} disabled={training}>
+          <button className="primary" onClick={train} disabled={training}>
+            <Icon name="refresh" size={16} />
             {training ? "Training…" : run ? "Retrain forecast" : "Train forecast"}
           </button>
         )}
-      </header>
+      </PageHeader>
 
-      {error && <p className="error" role="alert">{error}</p>}
-      {!data && !error && <p>Loading…</p>}
-      {data && !run && <p className="card">No forecast yet. Import sales data, then press “Train forecast”.</p>}
+      <ErrorAlert>{error}</ErrorAlert>
+      {!data && !error && <Loading />}
+      {data && !run && <Empty icon="forecast">No forecast yet. Import sales data, then press “Train forecast”.</Empty>}
 
       {run && (
         <>
@@ -142,7 +141,7 @@ export default function ForecastPage({ role }) {
           </div>
 
           <div className="tiles">
-            <Tile label={`Expected sales, next ${filters.horizon} days`} value={count(adjusted ? adjustedTotal : total)}
+            <Tile featured label={`Expected sales, next ${filters.horizon} days`} value={count(adjusted ? adjustedTotal : total)}
               note={adjusted ? `units with your adjustments (model: ${count(total)})` : "units"} />
             <Tile label="Model error (WAPE)" value={percent(accuracy.model_wape)} note="when prices are known in advance" />
             <Tile label="Error if prices unknown" value={optional(accuracy.model_wape_unchanged)}
@@ -154,73 +153,108 @@ export default function ForecastPage({ role }) {
           {adjustments
             .filter((a) => !filters.category || a.category === filters.category)
             .map((a) => (
-              <p className="card soon" key={a.adjustment_id}>
-                ● Your adjustment: {a.category} {a.percent > 0 ? "+" : ""}{a.percent}%{a.note && ` (${a.note})`}.
-                The chart’s range and the accuracy figures are for the model alone.
-              </p>
+              <div className="alert warn" key={a.adjustment_id}>
+                <Icon name="info" />
+                <span>
+                  Your adjustment: {a.category} {a.percent > 0 ? "+" : ""}{a.percent}%{a.note && ` (${a.note})`}.
+                  The chart’s range and the accuracy figures are for the model alone.
+                </span>
+              </div>
             ))}
 
           <section className="card">
-            <h2>Daily units sold and forecast</h2>
+            <div className="card-header">
+              <h2>Daily units sold and forecast</h2>
+              <div className="legend">
+                <span><i /> Sold</span>
+                <span><i className="forecast" /> Forecast</span>
+                <span><i className="range" /> Likely range (80%)</span>
+                {adjusted && <span><i className="dashed" /> With your adjustments</span>}
+              </div>
+            </div>
             <ResponsiveContainer width="100%" height={340}>
               <ComposedChart data={points} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <defs>
+                  <linearGradient id="sold" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--actual)" stopOpacity={0.14} />
+                    <stop offset="100%" stopColor="var(--actual)" stopOpacity={0} />
+                  </linearGradient>
+                </defs>
                 <CartesianGrid stroke="var(--grid)" vertical={false} />
-                <XAxis dataKey="date" tickFormatter={shortDate} minTickGap={40} stroke="var(--muted)" />
-                <YAxis tickFormatter={count} stroke="var(--muted)" width={56} />
-                <Tooltip content={<ChartTooltip />} />
-                <Legend />
-                <Area dataKey="range" name="Likely range (80%)" stroke="none" fill="var(--forecast)" fillOpacity={0.18} isAnimationActive={false} />
-                <Line dataKey="actual" name="Sold" stroke="var(--actual)" strokeWidth={2} dot={false} isAnimationActive={false} />
-                <Line dataKey="p50" name="Forecast" stroke="var(--forecast)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <XAxis dataKey="date" tickFormatter={shortDate} minTickGap={40} axisLine={false} tickLine={false} tickMargin={10}
+                  tick={{ fill: "var(--faint)", fontSize: 12 }} />
+                <YAxis tickFormatter={count} axisLine={false} tickLine={false} width={52} tick={{ fill: "var(--faint)", fontSize: 12 }} />
+                <Tooltip content={<ChartTooltip />} cursor={{ stroke: "var(--line-strong)" }} />
+                {history.length > 0 && <ReferenceLine x={history[history.length - 1].date} stroke="var(--line-strong)" strokeDasharray="3 3" />}
+                <Area dataKey="actual" stroke="none" fill="url(#sold)" activeDot={false} isAnimationActive={false} />
+                <Area dataKey="range" stroke="none" fill="var(--forecast)" fillOpacity={0.18} isAnimationActive={false} />
+                <Line dataKey="actual" stroke="var(--actual)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line dataKey="p50" stroke="var(--forecast)" strokeWidth={2.5} dot={false} isAnimationActive={false} />
                 {adjusted && (
-                  <Line dataKey="adjusted" name="With your adjustments" stroke="var(--forecast)" strokeWidth={2} strokeDasharray="5 4" dot={false} isAnimationActive={false} />
+                  <Line dataKey="adjusted" stroke="var(--forecast)" strokeWidth={2} strokeDasharray="5 4" dot={false} isAnimationActive={false} />
                 )}
               </ComposedChart>
             </ResponsiveContainer>
-            <p className="muted">
+            <p className="footnote">
               Assumes current prices and no promotions. If you change prices or run a promotion, sales will differ
               from this forecast. The accuracy figures come from tests where the real prices were known.
               {grouped && " The range for a group of products or stores is based on how far past totals missed."}
             </p>
             <details>
               <summary>Show forecast as a table</summary>
-              <table>
-                <thead><tr><th>Date</th><th>Low</th><th>Forecast</th><th>High</th>{adjusted && <th>Adjusted</th>}</tr></thead>
-                <tbody>
-                  {data.forecast.map((f) => (
-                    <tr key={f.date}><td>{shortDate(f.date)}</td><td>{count(f.p10)}</td><td>{count(f.p50)}</td><td>{count(f.p90)}</td>{adjusted && <td>{count(f.adjusted)}</td>}</tr>
-                  ))}
-                </tbody>
-              </table>
-              <button onClick={() => downloadCsv("forecast.csv", data.forecast)}>Export CSV</button>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>Date</th><th>Low</th><th>Forecast</th><th>High</th>{adjusted && <th>Adjusted</th>}</tr></thead>
+                  <tbody>
+                    {data.forecast.map((f) => (
+                      <tr key={f.date}><td>{shortDate(f.date)}</td><td>{count(f.p10)}</td><td className="strong">{count(f.p50)}</td><td>{count(f.p90)}</td>{adjusted && <td>{count(f.adjusted)}</td>}</tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <button onClick={() => downloadCsv("forecast.csv", data.forecast)}>
+                <Icon name="download" size={16} /> Export CSV
+              </button>
             </details>
           </section>
 
           <ReorderTable filters={filters} version={version} />
 
           <section className="card">
-            <h2>Accuracy over the last {run.metrics.test_days} days</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>Days ahead</th><th>LightGBM</th><th>Ridge regression</th><th>Seasonal-naive</th>
-                  <th>LightGBM, prices unknown</th><th>Ridge, prices unknown</th>
-                  <th>LightGBM, category totals</th><th>Ridge, category totals</th><th>Seasonal-naive, category totals</th>
-                </tr>
-              </thead>
-              <tbody>
-                {run.metrics.horizons.map((h) => (
-                  <tr key={h.horizon}>
-                    <td>{h.horizon}</td><td>{percent(h.model_wape)}</td><td>{optional(h.ridge_wape)}</td><td>{percent(h.naive_wape)}</td>
-                    <td>{optional(h.model_wape_unchanged)}</td><td>{optional(h.ridge_wape_unchanged)}</td>
-                    <td>{percent(h.category_model_wape)}</td><td>{optional(h.category_ridge_wape)}</td><td>{percent(h.category_naive_wape)}</td>
+            <div className="card-header">
+              <div>
+                <h2>Accuracy over the last {run.metrics.test_days} days</h2>
+                <p className="muted">Error is WAPE, so lower is better.</p>
+              </div>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th rowSpan={2}>Days ahead</th>
+                    <th className="group" colSpan={3}>Prices known</th>
+                    <th className="group" colSpan={2}>Prices unknown</th>
+                    <th className="group" colSpan={3}>Category totals</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-            <p className="muted">
-              Error is WAPE. Each of the {run.metrics.folds} test periods was forecast by a model that had not seen it.
-            </p>
+                  <tr>
+                    <th className="divide">LightGBM</th><th>Ridge</th><th>Seasonal-naive</th>
+                    <th className="divide">LightGBM</th><th>Ridge</th>
+                    <th className="divide">LightGBM</th><th>Ridge</th><th>Seasonal-naive</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {run.metrics.horizons.map((h) => (
+                    <tr key={h.horizon}>
+                      <td className="strong">{h.horizon}</td>
+                      <td className="divide">{percent(h.model_wape)}</td><td>{optional(h.ridge_wape)}</td><td>{percent(h.naive_wape)}</td>
+                      <td className="divide">{optional(h.model_wape_unchanged)}</td><td>{optional(h.ridge_wape_unchanged)}</td>
+                      <td className="divide">{percent(h.category_model_wape)}</td><td>{optional(h.category_ridge_wape)}</td><td>{percent(h.category_naive_wape)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="footnote">Each of the {run.metrics.folds} test periods was forecast by a model that had not seen it.</p>
           </section>
         </>
       )}

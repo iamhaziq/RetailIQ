@@ -2,9 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 import { request, send } from "../api.js";
 import { downloadCsv } from "../csv.js";
 import { can } from "../roles.js";
+import { Empty, ErrorAlert, Icon, Loading, PageHeader } from "../ui.jsx";
 
 const money = (value) => value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const whole = (value) => Math.round(value).toLocaleString("en-US");
+const signed = (value) => `${value > 0 ? "+" : ""}${whole(value)}`;
+const tone = (value) => (Math.round(value) > 0 ? "up" : Math.round(value) < 0 ? "down" : "");
 const range = (e) => `${e.value.toFixed(2)} (${e.low.toFixed(2)} to ${e.high.toFixed(2)})`;
 
 export default function PricingPage({ role }) {
@@ -36,94 +39,108 @@ export default function PricingPage({ role }) {
   const rules = data?.rules;
 
   return (
-    <main>
-      <header>
-        <h1>Pricing</h1>
+    <main className="page">
+      <PageHeader title="Pricing" subtitle="Recommended prices and how demand responds to them.">
         {allowed && (
-          <button disabled={busy} onClick={() => act(() => send("/api/pricing/run"))}>
+          <button className="primary" disabled={busy} onClick={() => act(() => send("/api/pricing/run"))}>
+            <Icon name="refresh" size={16} />
             {busy ? "Working…" : "Recommend prices"}
           </button>
         )}
-      </header>
-      {error && <p className="error" role="alert">{error}</p>}
-      {!data && !error && <p>Loading…</p>}
-
-      {data && (
-        <section className="card">
-          <h2>How strongly demand reacts to price</h2>
-          <table>
-            <thead><tr><th>Category</th><th>Normal days (95% range)</th><th>During promotions</th><th>In plain words</th></tr></thead>
-            <tbody>
-              {data.elasticity.map((e) => (
-                <tr key={e.category}>
-                  <td>{e.category}</td>
-                  <td>{range(e.baseline)}</td>
-                  <td>{e.promotion ? range(e.promotion) : "–"}</td>
-                  <td>1% dearer: about {Math.abs(e.baseline.value).toFixed(1)}% {e.baseline.value < 0 ? "fewer" : "more"} sales</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </section>
-      )}
+      </PageHeader>
+      <ErrorAlert>{error}</ErrorAlert>
+      {!data && !error && <Loading />}
 
       {data && !rows.length && (
-        <p className="card">No recommendations yet. Train the forecast, then press “Recommend prices”.</p>
+        <Empty icon="pricing">No recommendations yet. Train the forecast, then press “Recommend prices”.</Empty>
       )}
 
       {rows.length > 0 && (
         <section className="card">
-          <div className="bar">
+          <div className="card-header">
             <h2>Recommended prices</h2>
-            <button onClick={() => downloadCsv("prices.csv", rows)}>Export CSV</button>
+            <button onClick={() => downloadCsv("prices.csv", rows)}>
+              <Icon name="download" size={16} /> Export CSV
+            </button>
           </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Product</th><th>Now</th><th>Recommended</th><th>Competitor</th>
-                <th>Profit change, {rules.days} days</th><th>Revenue change</th><th>Decision</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.rec_id}>
-                  <td>
-                    {r.product_id} <span className="muted">{r.category}{r.mode === "clearance" ? ", clearance" : ""}</span>
-                    {r.note && <div className="muted">{r.note}</div>}
-                  </td>
-                  <td>{money(r.current_price)}</td>
-                  <td><strong>{money(r.recommended_price)}</strong></td>
-                  <td>{money(r.competitor_price)}</td>
-                  <td>{whole(r.profit_gain)}</td>
-                  <td>{whole(r.revenue_gain)}</td>
-                  <td>
-                    {!allowed ? (
-                      <span className="muted">{r.status}</span>
-                    ) : r.status === "pending" ? (
-                      <span className="actions">
-                        {[["accepted", "Accept"], ["dismissed", "Dismiss"]].map(([status, label]) => (
-                          <button key={status} disabled={busy}
-                            onClick={() => act(() => send(`/api/pricing/${r.rec_id}`, { status }, "PATCH"))}>
-                            {label}
-                          </button>
-                        ))}
-                      </span>
-                    ) : (
-                      <button disabled={busy} title="Undo"
-                        onClick={() => act(() => send(`/api/pricing/${r.rec_id}`, { status: "pending" }, "PATCH"))}>
-                        {r.status === "accepted" ? "✓ Accepted" : "Dismissed"} (undo)
-                      </button>
-                    )}
-                  </td>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Product</th><th>Now</th><th>Recommended</th><th>Competitor</th>
+                  <th>Profit change, {rules.days} days</th><th>Revenue change</th><th>Decision</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          <p className="muted">
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.rec_id}>
+                    <td>
+                      <span className="strong">{r.product_id}</span>
+                      <span className="sub">{r.category}{r.mode === "clearance" ? ", clearance" : ""}</span>
+                      {r.note && <span className="sub">{r.note}</span>}
+                    </td>
+                    <td>{money(r.current_price)}</td>
+                    <td className="strong">{money(r.recommended_price)}</td>
+                    <td>{money(r.competitor_price)}</td>
+                    <td className={tone(r.profit_gain)}>{signed(r.profit_gain)}</td>
+                    <td className={tone(r.revenue_gain)}>{signed(r.revenue_gain)}</td>
+                    <td>
+                      {!allowed ? (
+                        <span className="badge">{r.status}</span>
+                      ) : r.status === "pending" ? (
+                        <span className="tags" style={{ justifyContent: "flex-end", flexWrap: "nowrap", gap: 6 }}>
+                          <button className="primary small" disabled={busy}
+                            onClick={() => act(() => send(`/api/pricing/${r.rec_id}`, { status: "accepted" }, "PATCH"))}>
+                            Accept
+                          </button>
+                          <button className="ghost small" disabled={busy}
+                            onClick={() => act(() => send(`/api/pricing/${r.rec_id}`, { status: "dismissed" }, "PATCH"))}>
+                            Dismiss
+                          </button>
+                        </span>
+                      ) : (
+                        <span className="tags" style={{ justifyContent: "flex-end", flexWrap: "nowrap", gap: 6 }}>
+                          <span className={r.status === "accepted" ? "badge good" : "badge"}>
+                            {r.status === "accepted" ? "Accepted" : "Dismissed"}
+                          </span>
+                          <button className="ghost small" disabled={busy}
+                            onClick={() => act(() => send(`/api/pricing/${r.rec_id}`, { status: "pending" }, "PATCH"))}>
+                            Undo
+                          </button>
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="footnote">
             Limits: at least {rules.margin_floor * 100}% margin, at most {rules.max_change * 100}% change,
             within {rules.competitor_band * 100}% of the competitor. Unit cost comes from your data, or is assumed
             to be 60% of price if the file had none. Gains are model estimates. Accepting records your decision; it does not change any price.
           </p>
+        </section>
+      )}
+
+      {data && (
+        <section className="card">
+          <div className="card-header"><h2>How strongly demand reacts to price</h2></div>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Category</th><th>Normal days (95% range)</th><th>During promotions</th><th>In plain words</th></tr></thead>
+              <tbody>
+                {data.elasticity.map((e) => (
+                  <tr key={e.category}>
+                    <td className="strong">{e.category}</td>
+                    <td>{range(e.baseline)}</td>
+                    <td>{e.promotion ? range(e.promotion) : "–"}</td>
+                    <td>1% dearer: about {Math.abs(e.baseline.value).toFixed(1)}% {e.baseline.value < 0 ? "fewer" : "more"} sales</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
     </main>

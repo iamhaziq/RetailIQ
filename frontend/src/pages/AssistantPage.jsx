@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { send } from "../api.js";
+import { ErrorAlert, Icon, PageHeader } from "../ui.jsx";
 
 const EXAMPLES = [
   "What should I do first this week?",
@@ -30,25 +31,27 @@ export default function AssistantPage() {
   }
 
   return (
-    <main>
-      <h1>Assistant</h1>
-      <p className="muted">Answers come from your forecasts, stock, prices and news. Each question is answered on its own.</p>
-      <form className="filters" onSubmit={(e) => { e.preventDefault(); ask(question); }}>
-        <label className="wide">
-          Your question
-          <input value={question} maxLength={1000} onChange={(e) => setQuestion(e.target.value)} />
-        </label>
-        <button disabled={busy || question.trim().length < 3}>{busy ? "Thinking…" : "Ask"}</button>
+    <main className="page narrow">
+      <PageHeader title="Assistant"
+        subtitle="Answers come from your forecasts, stock, prices and news. Each question is answered on its own." />
+      <form className="card composer" onSubmit={(e) => { e.preventDefault(); ask(question); }}>
+        <input value={question} maxLength={1000} aria-label="Your question" placeholder="Ask about stock, prices or demand…"
+          autoFocus onChange={(e) => setQuestion(e.target.value)} />
+        <button className="primary" disabled={busy || question.trim().length < 3}>
+          <Icon name="send" size={16} />
+          {busy ? "Thinking…" : "Ask"}
+        </button>
       </form>
-      <div className="actions">
+      <div className="chips">
         {EXAMPLES.map((text) => <button key={text} disabled={busy} onClick={() => ask(text)}>{text}</button>)}
       </div>
-      {error && <p className="error" role="alert">{error}</p>}
+      <ErrorAlert>{error}</ErrorAlert>
+      {busy && <p className="card thinking" role="status">Looking through your data…</p>}
       {turns.map((t, i) => (
         <section className="card" key={turns.length - i}>
           <h2>{t.question}</h2>
           <p className="answer">{t.answer}</p>
-          <p className="muted">
+          <p className="footnote">
             Data used: {t.sources.length ? t.sources.map((s) => s.replace("get_", "")).join(", ") : "none"} · {t.model}
           </p>
         </section>

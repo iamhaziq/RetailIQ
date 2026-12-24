@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { request, send } from "../api.js";
 import { can } from "../roles.js";
+import { Empty, ErrorAlert, Icon, Loading, PageHeader } from "../ui.jsx";
 
-const MARK = { High: "▲", Medium: "●", Low: "○" };
-const TONE = { High: "risk", Medium: "soon", Low: "muted" };
+const TONE = { High: "risk", Medium: "soon", Low: "" };
 const day = (iso) => (iso ? new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short" }) : "");
 
 export default function NewsPage({ role }) {
@@ -51,22 +51,29 @@ export default function NewsPage({ role }) {
   const articles = (data?.articles ?? []).filter((a) => !impact || a.impact_level === impact);
 
   return (
-    <main>
-      <header>
-        <h1>Market news</h1>
-        {allowed && <button onClick={refresh} disabled={busy}>{busy ? "Working…" : "Refresh news"}</button>}
-      </header>
-      {error && <p className="error" role="alert">{error}</p>}
-      <p role="status">{message}</p>
+    <main className="page narrow">
+      <PageHeader title="Market news" subtitle="Headlines that may move demand in your categories.">
+        {allowed && (
+          <button className="primary" onClick={refresh} disabled={busy}>
+            <Icon name="refresh" size={16} />
+            {busy ? "Working…" : "Refresh news"}
+          </button>
+        )}
+      </PageHeader>
+      <ErrorAlert>{error}</ErrorAlert>
+      <p className="alert good" role="status">{message}</p>
 
       {data?.adjustments.length > 0 && (
         <section className="card">
-          <h2>Your forecast adjustments</h2>
+          <div className="card-header"><h2>Your forecast adjustments</h2></div>
           {data.adjustments.map((a) => (
-            <div className="bar" key={a.adjustment_id}>
-              <span>{a.category}: {a.percent > 0 ? "+" : ""}{a.percent}% {a.note && `– ${a.note}`}</span>
+            <div className="row list" key={a.adjustment_id}>
+              <span className="tags">
+                <span className="badge soon">{a.category} {a.percent > 0 ? "+" : ""}{a.percent}%</span>
+                <span className="muted">{a.note}</span>
+              </span>
               {allowed && (
-                <button disabled={busy}
+                <button className="ghost small" disabled={busy}
                   onClick={() => act(() => send(`/api/news/adjustments/${a.adjustment_id}`, null, "DELETE"))}>
                   Remove
                 </button>
@@ -76,48 +83,49 @@ export default function NewsPage({ role }) {
         </section>
       )}
 
-      <div className="filters">
-        <label>
-          Impact
-          <select value={impact} onChange={(e) => setImpact(e.target.value)}>
-            <option value="">All</option>
-            {Object.keys(MARK).map((level) => <option key={level}>{level}</option>)}
-          </select>
-        </label>
+      <div className="segmented" role="group" aria-label="Impact">
+        {["", ...Object.keys(TONE)].map((level) => (
+          <button key={level} aria-pressed={impact === level} onClick={() => setImpact(level)}>{level || "All"}</button>
+        ))}
       </div>
 
-      {data && !articles.length && <p className="card">No articles to show. Press “Refresh news”.</p>}
-      {articles.map((a) => (
-        <article className="card" key={a.article_id}>
-          <div className={TONE[a.impact_level]}>{MARK[a.impact_level]} {a.impact_level} impact · {a.related_category}</div>
-          <a href={a.url} target="_blank" rel="noreferrer">{a.headline}</a>
-          <p>{a.summary}</p>
-          <div className="bar">
-            <span className="muted">{[a.source, day(a.published_at)].filter(Boolean).join(" · ")}</span>
-            {allowed && (
-              <button onClick={() => setForm({ category: a.related_category, article_id: a.article_id, percent: "", note: "" })}>
-                Adjust forecast
-              </button>
+      {!data && !error && <Loading />}
+      {data && !articles.length && <Empty icon="news">No articles to show. Press “Refresh news”.</Empty>}
+      <div className="feed">
+        {articles.map((a) => (
+          <article className="card article" key={a.article_id}>
+            <div className="tags">
+              <span className={`badge ${TONE[a.impact_level]}`}>{a.impact_level} impact</span>
+              <span className="muted">{[a.related_category, a.source, day(a.published_at)].filter(Boolean).join(" · ")}</span>
+            </div>
+            <h2><a href={a.url} target="_blank" rel="noreferrer">{a.headline}</a></h2>
+            <p>{a.summary}</p>
+            {allowed && form?.article_id !== a.article_id && (
+              <div>
+                <button className="small" onClick={() => setForm({ category: a.related_category, article_id: a.article_id, percent: "", note: "" })}>
+                  Adjust forecast
+                </button>
+              </div>
             )}
-          </div>
-          {form?.article_id === a.article_id && (
-            <form className="filters" onSubmit={save}>
-              <label>
-                Change in demand (%)
-                <input type="number" min="-90" max="200" step="any" required autoFocus value={form.percent}
-                  onChange={(e) => setForm({ ...form, percent: e.target.value })} />
-              </label>
-              <label className="wide">
-                Reason
-                <input maxLength={300} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
-              </label>
-              <button disabled={busy}>Save for {form.category}</button>
-              <button type="button" onClick={() => setForm(null)}>Cancel</button>
-            </form>
-          )}
-        </article>
-      ))}
-      <p className="muted">Ratings and summaries are made by AI from headlines only. Open the article before acting.</p>
+            {form?.article_id === a.article_id && (
+              <form className="filters adjust" onSubmit={save}>
+                <label>
+                  Change in demand (%)
+                  <input type="number" min="-90" max="200" step="any" required autoFocus value={form.percent}
+                    onChange={(e) => setForm({ ...form, percent: e.target.value })} />
+                </label>
+                <label className="wide">
+                  Reason
+                  <input maxLength={300} value={form.note} onChange={(e) => setForm({ ...form, note: e.target.value })} />
+                </label>
+                <button className="primary" disabled={busy}>Save for {form.category}</button>
+                <button type="button" className="ghost" onClick={() => setForm(null)}>Cancel</button>
+              </form>
+            )}
+          </article>
+        ))}
+      </div>
+      <p className="footnote">Ratings and summaries are made by AI from headlines only. Open the article before acting.</p>
     </main>
   );
 }

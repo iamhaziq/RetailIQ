@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { request } from "../api.js";
 import { can } from "../roles.js";
+import { ErrorAlert, Icon, PageHeader } from "../ui.jsx";
+
+const REQUIRED = [
+  "Date", "Store ID", "Product ID", "Category", "Region", "Inventory Level", "Units Sold", "Units Ordered",
+  "Price", "Discount", "Competitor Pricing", "Weather Condition", "Holiday/Promotion", "Seasonality",
+];
+
+const day = (iso) =>
+  new Date(`${iso}T00:00:00`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
 
 export default function DataPage({ role }) {
   const [summary, setSummary] = useState(null);
@@ -35,45 +44,70 @@ export default function DataPage({ role }) {
   }
 
   return (
-    <main>
-      <h1>Data</h1>
-      {summary && (
-        <p className="card">
-          {summary.rows
-            ? `${summary.rows.toLocaleString("en-US")} sales rows, ${summary.products} products, ${summary.stores} stores, ${summary.first_date} to ${summary.last_date}.`
-            : "No sales data yet."}
-        </p>
-      )}
+    <main className="page narrow">
+      <PageHeader title="Data" subtitle="The sales history behind every forecast and price." />
+      {summary && (summary.rows ? (
+        <div className="tiles">
+          {[
+            ["Sales rows", summary.rows.toLocaleString("en-US")],
+            ["Products", summary.products],
+            ["Stores", summary.stores],
+          ].map(([label, value]) => (
+            <div className="card tile" key={label}>
+              <span className="tile-label">{label}</span>
+              <strong>{value}</strong>
+            </div>
+          ))}
+          <div className="card tile">
+            <span className="tile-label">Latest sales</span>
+            <strong>{day(summary.last_date)}</strong>
+            <span className="tile-note">from {day(summary.first_date)}</span>
+          </div>
+        </div>
+      ) : (
+        <p className="card">No sales data yet.</p>
+      ))}
       {can.importData(role) ? (
         <section className="card">
-          <h2>Upload a sales CSV</h2>
-          <p className="muted">
-            Required columns: Date, Store ID, Product ID, Category, Region, Inventory Level, Units Sold,
-            Units Ordered, Price, Discount, Competitor Pricing, Weather Condition, Holiday/Promotion,
-            Seasonality. Optional: Unit Cost. Up to 20 MB.
-          </p>
+          <div className="card-header">
+            <div>
+              <h2>Upload a sales CSV</h2>
+              <p className="muted">Up to 20 MB. Your file needs these columns; Unit Cost is optional.</p>
+            </div>
+          </div>
+          <ul className="columns">
+            {REQUIRED.map((name) => <li key={name}>{name}</li>)}
+            <li className="optional">Unit Cost (optional)</li>
+          </ul>
           <form onSubmit={upload}>
-            <input type="file" accept=".csv,text/csv" required aria-label="CSV file"
-              onChange={(e) => setFile(e.target.files[0] ?? null)} />
-            <p>
-              <label className="check">
-                <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-                Replace all current sales data, forecasts and price recommendations
-              </label>
-            </p>
-            <button disabled={busy || !file || !agreed}>{busy ? "Uploading…" : "Upload"}</button>
+            <label className="drop">
+              <Icon name="upload" size={24} />
+              <strong>{file ? file.name : "Choose a CSV file or drop it here"}</strong>
+              <input type="file" accept=".csv,text/csv" required aria-label="CSV file"
+                onChange={(e) => setFile(e.target.files[0] ?? null)} />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
+              Replace all current sales data, forecasts and price recommendations
+            </label>
+            <button className="primary" disabled={busy || !file || !agreed}>{busy ? "Uploading…" : "Upload"}</button>
           </form>
         </section>
       ) : (
         <p className="muted">Only an administrator can upload data.</p>
       )}
-      {error && <p className="error answer" role="alert">{error}</p>}
+      <ErrorAlert>{error}</ErrorAlert>
       {result && (
-        <div className="card" role="status">
-          <p>Imported {result.rows.toLocaleString("en-US")} rows for {result.products} products.</p>
-          {result.warnings.map((w) => <p className="soon" key={w}>{w}</p>)}
-          <p>Next: <a href="#forecast">train the forecast</a>.</p>
-        </div>
+        <>
+          <div className="alert good" role="status">
+            <Icon name="check" />
+            <span>
+              Imported {result.rows.toLocaleString("en-US")} rows for {result.products} products.{" "}
+              Next: <a href="#forecast">train the forecast</a>.
+            </span>
+          </div>
+          {result.warnings.map((w) => <div className="alert warn" key={w}><Icon name="alert" /><span>{w}</span></div>)}
+        </>
       )}
     </main>
   );

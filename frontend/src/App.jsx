@@ -7,6 +7,7 @@ import LoginPage from "./pages/LoginPage.jsx";
 import NewsPage from "./pages/NewsPage.jsx";
 import PricingPage from "./pages/PricingPage.jsx";
 import { ROLE_NAMES } from "./roles.js";
+import { Brand, Icon } from "./ui.jsx";
 
 const PAGES = {
   forecast: ["Forecast", ForecastPage],
@@ -37,21 +38,36 @@ export default function App() {
     };
   }, []);
 
-  if (checking) return <main>Loading…</main>;
+  if (checking) {
+    return <main className="splash" aria-label="Loading"><span className="logo"><Icon name="logo" size={24} /></span></main>;
+  }
   if (!user) return <LoginPage onSignIn={setUser} />;
 
   const Page = PAGES[page][1];
   return (
-    <>
-      <nav aria-label="Main">
-        <strong>RetailIQ</strong>
-        {Object.entries(PAGES).map(([key, [label]]) => (
-          <a key={key} href={`#${key}`} aria-current={key === page ? "page" : undefined}>{label}</a>
-        ))}
-        <span className="who muted">{user.username} · {ROLE_NAMES[user.role]}</span>
-        <button onClick={() => { token.clear(); setUser(null); }}>Sign out</button>
-      </nav>
+    <div className="shell">
+      <aside className="sidebar">
+        <Brand />
+        <nav aria-label="Main">
+          {Object.entries(PAGES).map(([key, [label]]) => (
+            <a key={key} href={`#${key}`} aria-current={key === page ? "page" : undefined}>
+              <Icon name={key} />
+              {label}
+            </a>
+          ))}
+        </nav>
+        <div className="account">
+          <span className="avatar" aria-hidden="true">{user.username[0]}</span>
+          <div>
+            <strong>{user.username}</strong>
+            <span className="muted">{ROLE_NAMES[user.role]}</span>
+          </div>
+          <button className="ghost" title="Sign out" aria-label="Sign out" onClick={() => { token.clear(); setUser(null); }}>
+            <Icon name="signOut" />
+          </button>
+        </div>
+      </aside>
       <Page role={user.role} />
-    </>
+    </div>
   );
 }
