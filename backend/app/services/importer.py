@@ -166,13 +166,16 @@ def load(session: Session, rows: list[dict]) -> dict:
     warnings = []
     if mixed:
         warnings.append(
-            f"{len(mixed)} products appear under more than one category. "
+            f"{len(mixed)} {'product appears' if len(mixed) == 1 else 'products appear'} under more than one category. "
             "Category results for this file will not be reliable."
         )
     if stopped:
+        subject, verdict, them = (
+            ("product has", "It is", "it") if stopped == 1 else ("products have", "They are", "them")
+        )
         warnings.append(
-            f"{stopped} products have not sold in the last {STOPPED_AFTER} days of the data. "
-            "They are treated as discontinued: no forecast, reorder or price for them."
+            f"{stopped} {subject} not sold in the last {STOPPED_AFTER} days of the data. "
+            f"{verdict} treated as discontinued: no forecast, reorder or price for {them}."
         )
     if assumed:
         warnings.append(

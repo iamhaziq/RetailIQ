@@ -9,3 +9,4 @@ data/sample_sales.csv
 .DS_Store
 .claude/
 .jwt_secret
+data/demo_*.csv
