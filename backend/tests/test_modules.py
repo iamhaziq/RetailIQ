@@ -1,11 +1,13 @@
+import numpy as np
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 import generate
 from app.db import SessionLocal
 from app.main import app
-from app.models import ForecastRun, SalesRecord
+from app.models import ForecastRun, PriceRecommendation, SalesRecord
 from app.services import agent, gemini, news, pricing
 
 
@@ -92,15 +94,135 @@ def test_assistant_uses_tools(client, monkeypatch):
     assert body["answer"] == "Order toys." and body["sources"] == ["get_reorder"]
     assert sent == [1, 3]
 
+    # An answer without words is not an answer: the next model is tried.
+    replies = [{"role": "model", "parts": [{"text": t}]} for t in [".", "Order toys."]]
+    assert client.post("/api/assistant", json={"question": "What should I order?"}).json()["answer"] == "Order toys."
 
-def test_every_tool_runs(client):
-    from app.db import SessionLocal
 
+def test_assistant_must_answer_on_its_last_step(client, monkeypatch):
+    modes = []
+
+    def generate(model, body):
+        modes.append(body["toolConfig"]["functionCallingConfig"]["mode"])
+        if modes[-1] == "NONE":
+            return {"role": "model", "parts": [{"text": "Garden chairs are not in the data."}]}
+        return {"role": "model", "parts": [{"functionCall": {"name": "get_reorder", "args": {"product": "chairs"}}}]}
+
+    monkeypatch.setattr(gemini, "generate", generate)
+    reply = client.post("/api/assistant", json={"question": "Do I need to reorder garden chairs?"})
+    assert reply.status_code == 200 and "not in the data" in reply.json()["answer"]
+    assert modes == ["AUTO"] * (agent.MAX_STEPS - 1) + ["NONE"]
+
+
+def test_every_tool_runs(client, monkeypatch):
+    client.post("/api/pricing/run")
     with SessionLocal() as session:
         for name in agent.FUNCTIONS:
             assert "error" not in agent.call(session, name, {})
         assert "error" in agent.call(session, "get_news", {"nonsense": 1})
         assert "error" in agent.call(session, "delete_everything", {})
+
+        # The accuracy measured is for everything, and must say so when asked about one category.
+        assert "all products" in agent.call(session, "get_forecast", {"category": "Toys"})["model_error"]["covers"]
+
+        # Clearance rarely pays, so it must be listed even when it is last by profit.
+        rows = session.scalars(select(PriceRecommendation).order_by(PriceRecommendation.profit_gain)).all()
+        for r in rows:
+            r.mode = "profit"
+        rows[0].mode = "clearance"
+        told = agent.call(session, "get_pricing", {})
+        assert [r["product_id"] for r in told["clearance"]] == [rows[0].product_id]
+        assert told["products_priced"] == len(rows) and told["on_clearance"] == 1
+        for r in told["recommendations"] + told["clearance"]:
+            change = r["recommended_price"] - r["current_price"]
+            assert r["change"] == ("rise" if change > 0 else "cut" if change < 0 else "keep")
+
+        # Every price is listed, and if the list is cut short the rest are counted.
+        assert len(told["recommendations"]) == len(rows) and told["not_listed"] == 0
+        assert sum(r["change"] == "cut" for r in told["recommendations"]) == told["price_cuts"]
+        monkeypatch.setattr(agent, "LISTED", 3)
+        short = agent.call(session, "get_pricing", {})
+        assert len(short["recommendations"]) == 3 and short["not_listed"] == len(rows) - 3
+        session.rollback()
+
+
+def test_assistant_finds_names_as_people_write_them():
+    known = ["Smart Watch", "Whole Milk 2L", "Winter Parka", "Winter Boots", "P001", "P0010"]
+    for wanted, name in [
+        ("smart watches", "Smart Watch"), ("Winter Parkas", "Winter Parka"), ("milk", "Whole Milk 2L"),
+        ("P001", "P001"),
+    ]:
+        assert agent._find("product", wanted, known) == name
+    for wanted in ["winter", "P00", "sofa", "", "s"]:  # unclear, partial code, unknown, empty
+        with pytest.raises(agent.NotFound):
+            agent._find("product", wanted, known)
+
+
+def test_assistant_never_reads_a_wrong_name_as_nothing_to_do(client):
+    with SessionLocal() as session:
+        def ask(tool, **args):
+            return agent.call(session, tool, args)
+
+        for tool in ["get_forecast", "get_reorder", "get_pricing", "get_news"]:
+            assert "P0002" in ask(tool, category="p0002")["error"]  # told it is a product
+            assert "Toys" in ask(tool, category="Sofas")["error"]   # told what exists
+        assert ask("get_reorder", category="toys") == ask("get_reorder", category="Toys")
+        assert "error" in ask("get_reorder", product="Sofa")
+        assert "error" in ask("get_reorder", store="Nowhere")
+
+        one = ask("get_reorder", product="p0002", lead_time=5)
+        rows = client.get("/api/forecast/reorder", params={"product_id": "P0002", "lead_time": 5}).json()
+        assert [r["order_quantity"] for r in one["stock_by_store"]] == [r["order_quantity"] for r in rows]
+        assert len(ask("get_reorder", product="P0002", store="S001")["stock_by_store"]) == 1
+
+        shown = client.get("/api/forecast", params={"product_id": "P0002", "store_id": "S001"}).json()["forecast"]
+        told = ask("get_forecast", product="P0002", store="S001")["expected_units"]["P0002"]
+        assert told == pytest.approx(sum(p["p50"] for p in shown), abs=2)
+
+
+def test_clearance_never_raises_a_price():
+    for elasticity in [-0.3, -0.8, -1.5, -3]:
+        for cost in [4, 9, 9.9, 12]:
+            for competitor in [5, 10, 20]:
+                r = pricing.recommend(10, cost, competitor, elasticity, demand=100, stock=900, clearance=True)
+                assert r["recommended_price"] <= 10 and r["note"]
+    assert pricing.recommend(10, 5, 10, -2, demand=100, stock=900, clearance=True)["recommended_price"] < 10
+
+
+def test_a_price_effect_must_be_clear():
+    def sales(elasticity):
+        rng = np.random.default_rng(1)
+        days = pd.date_range("2025-01-01", periods=300)
+        prices = rng.uniform(8, 12, len(days))
+        return pd.DataFrame({
+            "sale_date": days.date, "store_id": "S1", "product_id": "A", "category": "Toys",
+            "units_sold": np.round(100 * (prices / 10) ** elasticity * rng.lognormal(0, 0.3, len(days))),
+            "inventory_level": 10_000, "selling_price": prices, "discount": 0.0, "is_promotional": False,
+            "weather": "Sunny", "season": "Winter",
+        })
+
+    assert not pricing.estimate(sales(0))[0]["clear"]
+    assert pricing.estimate(sales(-2))[0]["clear"]
+
+
+def test_no_prices_without_a_clear_effect(client, monkeypatch):
+    unclear = [{"category": "Toys", "baseline": {"value": -0.01}, "clear": False}]
+    monkeypatch.setattr(pricing, "estimate", lambda sales: unclear)
+    reply = client.post("/api/pricing/run")
+    assert reply.status_code == 422 and "no clear effect" in reply.json()["detail"]
+
+
+def test_price_cut_warns_when_stock_is_short(client):
+    client.post("/api/pricing/run")
+    supply = {}
+    for r in client.get("/api/forecast/reorder", params={"lead_time": pricing.LEAD_TIME}).json():
+        supply[r["product_id"]] = supply.get(r["product_id"], 0) + r["available"]
+    warned = 0
+    for r in client.get("/api/pricing").json()["recommendations"]:
+        short = r["recommended_price"] < r["current_price"] and r["new_units"] - supply[r["product_id"]] >= 1
+        assert short == r["note"].startswith("Order stock before cutting")
+        warned += short
+    assert warned
 
 
 def test_adjustments_change_the_numbers(client):

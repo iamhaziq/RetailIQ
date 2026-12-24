@@ -118,7 +118,7 @@ export default function PricingPage({ role }) {
           <p className="footnote">
             Limits: at least {rules.margin_floor * 100}% margin, at most {rules.max_change * 100}% change,
             within {rules.competitor_band * 100}% of the competitor. Clearance is for stock that would last more
-            than {rules.surplus_multiple} times as long as usual for that product, or over {rules.dead_stock_days} days. Unit cost comes from your data, or is assumed
+            than {rules.surplus_multiple} times as long as usual for that product, or over {rules.dead_stock_days} days, and never raises a price. Unit cost comes from your data, or is assumed
             to be 60% of price if the file had none. Gains are model estimates. Accepting records your decision; it does not change any price.
           </p>
         </section>
@@ -136,7 +136,11 @@ export default function PricingPage({ role }) {
                     <td className="strong">{e.category}</td>
                     <td>{range(e.baseline)}</td>
                     <td>{e.promotion ? range(e.promotion) : "–"}</td>
-                    <td>1% dearer: about {Math.abs(e.baseline.value).toFixed(1)}% {e.baseline.value < 0 ? "fewer" : "more"} sales</td>
+                    <td>
+                      {e.clear
+                        ? `1% dearer: about ${Math.abs(e.baseline.value).toFixed(1)}% fewer sales`
+                        : "No clear effect, so no prices are recommended"}
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -16,6 +16,7 @@ COMPETITOR_BAND = 0.15   # stay this close to the competitor's price
 SURPLUS_MULTIPLE = 2     # stock lasting this many times longer than usual is surplus
 DEAD_STOCK_DAYS = 180    # stock lasting longer than this is surplus, usual or not
 HORIZON = 14
+LEAD_TIME = 5           # days, for orders whose arrival the data does not show
 
 
 class PricingError(ValueError):
@@ -79,6 +80,8 @@ def estimate(sales: pd.DataFrame) -> list[dict]:
             "category": category,
             "baseline": summary("price"),
             "promotion": summary("price", "price_promo") if "price_promo" in names else None,
+            # Demand clearly falls as price rises: the whole 95% range is below zero.
+            "clear": summary("price")["high"] < 0,
             "r_squared": float(1 - (residual**2).sum() / (target**2).sum()),
             "observations": len(target),
         })
@@ -124,15 +127,21 @@ def recommend(price, cost, competitor, elasticity, demand, stock, clearance=Fals
     """Try every price in the allowed range and keep the best one.
 
     Demand follows the fitted curve: demand * (new price / price) ** elasticity.
+    Clearance only ever cuts a price or keeps it.
     """
     floor = cost * 1.05 if clearance else cost / (1 - MARGIN_FLOOR)
     low = max(floor, price * (1 - MAX_CHANGE), competitor * (1 - COMPETITOR_BAND))
     high = min(price * (1 + MAX_CHANGE), competitor * (1 + COMPETITOR_BAND))
+    if clearance:
+        high = min(high, price)
     note = ""
     if low > high:
         # The limits contradict each other. Never go below the margin floor.
         low = high = max(floor, high)
         note = "Limits conflict; price set by the margin floor or competitor ceiling."
+        if clearance and low >= price:
+            low = high = price
+            note = "Surplus stock, but the limits leave no room for a cut."
 
     candidates = np.linspace(low, high, 200)
     units = demand * (candidates / price) ** elasticity
@@ -143,7 +152,9 @@ def recommend(price, cost, competitor, elasticity, demand, stock, clearance=Fals
     best = int(np.argmax(score))
     new_price, new_units = float(candidates[best]), float(units[best])
 
-    if not note and high > low and best in (0, len(candidates) - 1):
+    if clearance and not note and new_price == price:
+        note = "Surplus stock, but a lower price would not bring in more cash."
+    elif not note and high > low and best in (0, len(candidates) - 1):
         note = "Best price is at a limit."
     return {
         "recommended_price": round(new_price, 2),
@@ -168,10 +179,15 @@ def run(session: Session) -> None:
     if not demand:
         raise PricingError("Train the forecast first: prices are based on forecast demand.")
 
-    elasticity = {r["category"]: r["baseline"]["value"] for r in estimate(sales)}
+    # Without a clear effect of price on demand there is no basis for a price.
+    elasticity = {r["category"]: r["baseline"]["value"] for r in estimate(sales) if r["clear"]}
     usual = usual_cover(sales)
     latest = sales.sort_values("sale_date").groupby(["store_id", "product_id"]).tail(1)
     competitor = latest.groupby("product_id")["competitor_price"].mean()
+
+    supply = {}  # stock in all stores, plus orders on their way
+    for r in forecast.reorder(session, LEAD_TIME):
+        supply[r["product_id"]] = supply.get(r["product_id"], 0) + r["available"]
 
     rows, now = [], datetime.now(timezone.utc)
     factors = forecast.adjustment_factors(session)
@@ -183,8 +199,7 @@ def run(session: Session) -> None:
     }
     for p in session.scalars(select(Product)):
         e = elasticity.get(p.category)
-        # A positive or missing elasticity gives no sensible basis for a price.
-        if e is None or e >= 0 or p.product_id not in demand or p.product_id not in competitor:
+        if e is None or p.product_id not in demand or p.product_id not in competitor:
             continue
         units = demand[p.product_id] * factors.get(p.category, 1)
         # With no history to compare against, only dead stock counts as surplus.
@@ -198,6 +213,11 @@ def run(session: Session) -> None:
             reason = f"Stock for about {p.current_stock / units * HORIZON:.0f} days"
             reason += f"; usually {normal:.0f}." if np.isfinite(normal) else "."
             result["note"] = f"{reason} {result['note']}".strip()
+        short = result["new_units"] - supply.get(p.product_id, 0)
+        if result["recommended_price"] < p.current_price and short >= 1:
+            result["note"] = (
+                f"Order stock before cutting: about {short:,.0f} units short over {HORIZON} days. {result['note']}"
+            ).strip()
         rows.append({
             "product_id": p.product_id, "generated_at": now, "current_price": p.current_price,
             "competitor_price": round(float(competitor[p.product_id]), 2), "elasticity": e,
@@ -205,7 +225,7 @@ def run(session: Session) -> None:
             **result,
         })
     if not rows:
-        raise PricingError("Prices have not varied enough to estimate how demand responds to them.")
+        raise PricingError("No prices recommended: this data shows no clear effect of price on demand.")
     session.execute(delete(PriceRecommendation))
     session.execute(insert(PriceRecommendation), rows)
     session.commit()

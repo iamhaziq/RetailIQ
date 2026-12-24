@@ -46,7 +46,7 @@ Press **Recommend prices**.
 
 | Product | Now → recommended | Story |
 |---|---|---|
-| Wireless Earbuds | 49.90 → 40.92 | Good margin: cut the price, sell far more. Largest profit gain. |
+| Wireless Earbuds | 49.90 → 40.92 | Good margin: cut the price, sell far more. Largest profit gain. The app warns to order stock first. |
 | Running Shoes | 59.00 → 70.80 | Thin margin, competitor dearer: raise it. Profit up, revenue down. |
 | Cotton T-Shirt | 12.90 → 10.44 | Summer stock left over in December: clearance. |
 | Desk Fan 16in | 32.00 → 25.87 | Clearance. Profit falls, but surplus stock turns into cash. |
@@ -66,6 +66,7 @@ page to show the dashed adjusted line. Delete it afterwards if you record again.
 ## 6. Assistant page (needs the Gemini key)
 
 - "What should I order first?"
+- "Do I need to order more Winter Parkas?"
 - "Which price change would earn the most?"
 - "How accurate is the toy forecast?"
 - "Which products should I put on clearance?"
