@@ -9,9 +9,9 @@ from datetime import date
 from sqlalchemy import delete, insert
 from sqlalchemy.orm import Session
 
-from ..models import Forecast, ForecastRun, PriceRecommendation, Product, SalesRecord
+from ..models import Forecast, PriceRecommendation, Product, SalesRecord
 
-# The source data has no unit cost, so it is assumed to be this share of price.
+# "Unit Cost" is optional. Where it is missing, cost is assumed to be this share of price.
 ASSUMED_COST_RATIO = 0.6
 MAX_ERRORS = 20
 
@@ -68,6 +68,10 @@ COLUMNS = {
 }
 
 
+def _optional_price(text: str) -> float | None:
+    return _price(text) if text else None
+
+
 class CSVError(ValueError):
     def __init__(self, errors: list[str]):
         super().__init__("; ".join(errors))
@@ -85,6 +89,7 @@ def parse(content: bytes) -> list[dict]:
     if missing:
         raise CSVError([f"Missing columns: {', '.join(missing)}"])
 
+    has_cost = "Unit Cost" in reader.fieldnames
     rows, errors, seen = [], [], set()
     for line, raw in enumerate(reader, start=2):
         row = {}
@@ -93,7 +98,14 @@ def parse(content: bytes) -> list[dict]:
                 row[field] = parser((raw[column] or "").strip())
             except ValueError as error:
                 errors.append(f"Line {line}, {column}: {error}")
-        if len(row) == len(COLUMNS):
+        complete = len(row) == len(COLUMNS)
+        if has_cost:
+            try:
+                row["unit_cost"] = _optional_price((raw["Unit Cost"] or "").strip())
+            except ValueError as error:
+                errors.append(f"Line {line}, Unit Cost: {error}")
+                complete = False
+        if complete:
             key = (row["sale_date"], row["store_id"], row["product_id"])
             if key in seen:
                 errors.append(f"Line {line}: repeats an earlier date, store and product")
@@ -114,7 +126,7 @@ def load(session: Session, rows: list[dict]) -> dict:
     for row in rows:
         by_product[row["product_id"]].append(row)
 
-    products, mixed = [], []
+    products, mixed, assumed = [], [], 0
     for product_id, records in sorted(by_product.items()):
         categories = Counter(r["category"] for r in records)
         if len(categories) > 1:
@@ -122,6 +134,10 @@ def load(session: Session, rows: list[dict]) -> dict:
         latest_date = max(r["sale_date"] for r in records)
         latest = [r for r in records if r["sale_date"] == latest_date]
         price = round(sum(r["selling_price"] for r in latest) / len(latest), 2)
+        costs = [r["unit_cost"] for r in latest if r.get("unit_cost")]
+        if not costs:
+            assumed += 1
+        cost = sum(costs) / len(costs) if costs else price * ASSUMED_COST_RATIO
         products.append({
             "product_id": product_id,
             "product_name": product_id,
@@ -129,17 +145,18 @@ def load(session: Session, rows: list[dict]) -> dict:
             "current_price": price,
             # Stock left at the end of the last day, across all stores.
             "current_stock": sum(max(0, r["inventory_level"] - r["units_sold"]) for r in latest),
-            "unit_cost": round(price * ASSUMED_COST_RATIO, 2),
+            "unit_cost": round(cost, 2),
         })
 
-    # Forecasts describe the old data, so they go too.
+    # Forecasts describe the old data, so they go too. The record of past training
+    # runs and price decisions stays.
     session.execute(delete(PriceRecommendation))
     session.execute(delete(Forecast))
-    session.execute(delete(ForecastRun))
     session.execute(delete(SalesRecord))
     session.execute(delete(Product))
     session.execute(insert(Product), products)
-    session.execute(insert(SalesRecord), rows)
+    # unit_cost belongs to the product, not to each day's sales.
+    session.execute(insert(SalesRecord), [{field: r[field] for field, _ in COLUMNS.values()} for r in rows])
     session.commit()
 
     warnings = []
@@ -147,5 +164,11 @@ def load(session: Session, rows: list[dict]) -> dict:
         warnings.append(
             f"{len(mixed)} products appear under more than one category. "
             "Category results for this file will not be reliable."
+        )
+    if assumed:
+        warnings.append(
+            f"No unit cost for {assumed} of {len(products)} products, so it is assumed to be "
+            f"{ASSUMED_COST_RATIO:.0%} of price. Price recommendations depend heavily on this. "
+            'Add a "Unit Cost" column for real figures.'
         )
     return {"rows": len(rows), "products": len(products), "warnings": warnings}

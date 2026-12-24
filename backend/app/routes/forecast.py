@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..db import get_session
-from ..models import Forecast, ForecastRun, Product, SalesRecord
+from ..models import Forecast, Product, SalesRecord
 from ..services import auth, forecast
 
 router = APIRouter(prefix="/api/forecast")
@@ -44,7 +44,7 @@ def read(
         ],
         "stores": list(session.scalars(select(SalesRecord.store_id).distinct().order_by(SalesRecord.store_id))),
     }
-    latest = session.scalar(select(ForecastRun).order_by(ForecastRun.run_id.desc()).limit(1))
+    latest = forecast.latest_run(session)
     if latest is None:
         return {"run": None, "options": options, "history": [], "forecast": []}
 
@@ -72,6 +72,16 @@ def read(
         Forecast,
     ).group_by(Forecast.forecast_date).order_by(Forecast.forecast_date)).all()
 
+    # What the managers' adjustments add to each day, on top of the model.
+    factors = forecast.adjustment_factors(session)
+    extra = {}
+    for day, group, units in session.execute(narrow(
+        select(Forecast.forecast_date, Product.category, func.sum(Forecast.p50))
+        .where(Forecast.day_ahead <= horizon),
+        Forecast,
+    ).group_by(Forecast.forecast_date, Product.category)):
+        extra[day] = extra.get(day, 0) + units * (factors.get(group, 1) - 1)
+
     if product_id:
         level = "product"
     elif category and store_id:
@@ -85,7 +95,10 @@ def read(
         if series > 1:  # ranges cannot simply be added across series
             p10, p90 = min(p50 * total["low"], p50), max(p50 * total["high"], p50)
             coverage = total["coverage"]
-        points.append({"date": day, "p10": round(p10, 1), "p50": round(p50, 1), "p90": round(p90, 1)})
+        points.append({
+            "date": day, "p10": round(p10, 1), "p50": round(p50, 1), "p90": round(p90, 1),
+            "adjusted": round(p50 + extra.get(day, 0), 1),
+        })
 
     return {
         "run": {

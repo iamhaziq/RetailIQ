@@ -50,7 +50,7 @@ export default function DataPage({ role }) {
           <p className="muted">
             Required columns: Date, Store ID, Product ID, Category, Region, Inventory Level, Units Sold,
             Units Ordered, Price, Discount, Competitor Pricing, Weather Condition, Holiday/Promotion,
-            Seasonality. Up to 20 MB.
+            Seasonality. Optional: Unit Cost. Up to 20 MB.
           </p>
           <form onSubmit={upload}>
             <input type="file" accept=".csv,text/csv" required aria-label="CSV file"

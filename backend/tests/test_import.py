@@ -74,6 +74,13 @@ def test_known_elasticity_can_be_recovered(sample):
         assert (x @ y) / (x @ x) == pytest.approx(truth, abs=0.15), category
 
 
+def test_unit_cost_is_used_when_given(client, sample):
+    upload(client, sample.read_bytes())
+    costs = {r["Product ID"]: float(r["Unit Cost"]) for r in csv.DictReader(sample.open())}
+    for p in client.get("/api/products").json():
+        assert p["unit_cost"] == pytest.approx(costs[p["product_id"]])
+
+
 def test_non_utf8_file():
     with pytest.raises(importer.CSVError):
         importer.parse(b"\xff\xfe\x00")

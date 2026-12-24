@@ -12,10 +12,17 @@ from datetime import datetime, timezone
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
 from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
-from ..models import Forecast, ForecastRun, PriceRecommendation, Product, SalesRecord
+from ..models import (
+    Forecast, ForecastAdjustment, ForecastRun, PriceRecommendation, Product, SalesRecord,
+)
 
 HORIZONS = (7, 14, 28)
 MAX_AHEAD = max(HORIZONS)
@@ -121,8 +128,8 @@ def actual_plan(wide, target: np.ndarray, series: np.ndarray) -> dict:
     }
 
 
-def train(wide, info, last_day: int, rounds: int = 300) -> dict[str, lgb.Booster]:
-    """Train on targets up to and including row `last_day`."""
+def training_table(wide, info, last_day: int) -> tuple[pd.DataFrame, np.ndarray]:
+    """Features and units sold for targets up to and including row `last_day`."""
     rng = np.random.default_rng(0)
     units = wide["units_sold"].to_numpy()
     target, series = np.nonzero(~np.isnan(units[: last_day + 1]))
@@ -131,8 +138,11 @@ def train(wide, info, last_day: int, rounds: int = 300) -> dict[str, lgb.Booster
     keep = origin >= 27
     target, series, ahead, origin = target[keep], series[keep], ahead[keep], origin[keep]
 
-    x = features(wide, info, origin, series, ahead, actual_plan(wide, target, series))
-    data = lgb.Dataset(x, units[target, series], categorical_feature=CATEGORICAL, free_raw_data=False)
+    return features(wide, info, origin, series, ahead, actual_plan(wide, target, series)), units[target, series]
+
+
+def train(x: pd.DataFrame, units: np.ndarray, rounds: int = 300) -> dict[str, lgb.Booster]:
+    data = lgb.Dataset(x, units, categorical_feature=CATEGORICAL, free_raw_data=False)
     base = {
         "objective": "quantile", "learning_rate": 0.03, "num_leaves": 31,
         "min_data_in_leaf": 100, "verbose": -1, "seed": 0, "deterministic": True,
@@ -140,10 +150,40 @@ def train(wide, info, last_day: int, rounds: int = 300) -> dict[str, lgb.Booster
     return {name: lgb.train({**base, "alpha": q}, data, rounds) for name, q in QUANTILES.items()}
 
 
+# Inputs measured in units or money. Logged for Ridge, because price and season
+# multiply demand rather than add to it.
+LOGGED = ["last", "same_weekday", "weekday4", "mean7", "mean28", "price", "price_vs_usual", "competitor_vs_price"]
+
+
+def train_ridge(x: pd.DataFrame, units: np.ndarray):
+    """The simple model to compare against: linear regression with a small penalty."""
+    numeric = [c for c in x.columns if c not in CATEGORICAL and c not in LOGGED]
+    fill = lambda: SimpleImputer(strategy="median")
+    columns = ColumnTransformer([
+        ("groups", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL),
+        ("logged", make_pipeline(FunctionTransformer(np.log1p), fill(), StandardScaler()), LOGGED),
+        ("numeric", make_pipeline(fill(), StandardScaler()), numeric),
+    ])
+    return make_pipeline(columns, Ridge(alpha=1.0)).fit(x, np.log1p(units))
+
+
+def predict_ridge(model, x: pd.DataFrame) -> np.ndarray:
+    return np.clip(np.expm1(model.predict(x)), 0, None)
+
+
 def predict(models, x: pd.DataFrame) -> dict[str, np.ndarray]:
     # Separate quantile models can cross; sorting puts them back in order.
     stacked = np.sort(np.clip(np.vstack([m.predict(x) for m in models.values()]), 0, None), axis=0)
     return dict(zip(models, stacked))
+
+
+def unchanged_plan(wide, origin: np.ndarray, series: np.ndarray) -> dict:
+    """What the live forecast assumes: each price stays as it is, with no promotion."""
+    return {
+        "price": wide["selling_price"].to_numpy()[origin, series],
+        "discount": np.zeros(len(origin)),
+        "promo": np.zeros(len(origin)),
+    }
 
 
 def window(wide, origin: int):
@@ -164,9 +204,12 @@ def backtest(wide, info) -> pd.DataFrame:
     results = []
     for fold in range(folds):
         origin = days - 1 - (folds - fold) * MAX_AHEAD
-        models = train(wide, info, origin)
+        table = training_table(wide, info, origin)
+        models, ridge = train(*table), train_ridge(*table)
         o, series, ahead = window(wide, origin)
         x = features(wide, info, o, series, ahead, actual_plan(wide, o + ahead, series))
+        # The same days again, without being told what prices turned out to be.
+        blind = features(wide, info, o, series, ahead, unchanged_plan(wide, o, series))
         results.append(pd.DataFrame({
             "fold": fold,
             "ahead": ahead,
@@ -176,6 +219,9 @@ def backtest(wide, info) -> pd.DataFrame:
             "actual": units[o + ahead, series],
             "naive": x["same_weekday"],
             **predict(models, x),
+            "ridge": predict_ridge(ridge, x),
+            "p50_unchanged": predict(models, blind)["p50"],
+            "ridge_unchanged": predict_ridge(ridge, blind),
         }))
     return pd.concat(results).dropna(subset=["actual", "naive", "p50"])
 
@@ -185,7 +231,7 @@ def wape(actual, predicted) -> float:
 
 
 def daily_totals(results: pd.DataFrame, by: list[str]) -> pd.DataFrame:
-    totals = results.groupby(["fold", "ahead", *by], as_index=False)[["actual", "naive", "p50"]].sum()
+    totals = results.groupby(["fold", "ahead", *by], as_index=False)[["actual", "naive", "p50", "ridge"]].sum()
     totals["ratio"] = totals["actual"] / totals["p50"].clip(lower=1)
     return totals
 
@@ -215,6 +261,10 @@ def evaluate(results: pd.DataFrame) -> dict:
             "naive_wape": wape(part["actual"], part["naive"]),
             "category_model_wape": wape(total["actual"], total["p50"]),
             "category_naive_wape": wape(total["actual"], total["naive"]),
+            "ridge_wape": wape(part["actual"], part["ridge"]),
+            "category_ridge_wape": wape(total["actual"], total["ridge"]),
+            "model_wape_unchanged": wape(part["actual"], part["p50_unchanged"]),
+            "ridge_wape_unchanged": wape(part["actual"], part["ridge_unchanged"]),
         })
     return {
         "folds": int(results["fold"].nunique()),
@@ -235,14 +285,9 @@ def run(session: Session) -> dict:
     metrics = evaluate(backtest(wide, info))
 
     last = len(wide["units_sold"]) - 1
-    models = train(wide, info, last)
+    models = train(*training_table(wide, info, last))
     origin, series, ahead = window(wide, last)
-    # Future plan assumption: each price stays as it is, with no promotion.
-    plan = {
-        "price": wide["selling_price"].to_numpy()[origin, series],
-        "discount": np.zeros(len(ahead)),
-        "promo": np.zeros(len(ahead)),
-    }
+    plan = unchanged_plan(wide, origin, series)
     predicted = predict(models, features(wide, info, origin, series, ahead, plan))
 
     end = wide["units_sold"].index[-1]
@@ -267,14 +312,30 @@ def run(session: Session) -> dict:
     return metrics
 
 
+def latest_run(session: Session) -> ForecastRun | None:
+    """The run behind the saved forecast. Older runs are history only."""
+    if session.scalar(select(Forecast.forecast_id).limit(1)) is None:
+        return None
+    return session.scalar(select(ForecastRun).order_by(ForecastRun.run_id.desc()).limit(1))
+
+
+def adjustment_factors(session: Session) -> dict[str, float]:
+    """Each category's multiplier from the managers' adjustments, applied until deleted."""
+    factors = {}
+    for category, percent in session.execute(select(ForecastAdjustment.category, ForecastAdjustment.percent)):
+        factors[category] = factors.get(category, 1.0) * (1 + percent / 100)
+    return factors
+
+
 REVIEW_DAYS = 7  # how much demand one order should cover beyond the lead time
 
 
 def reorder(session: Session, lead_time: int, category=None, product_id=None, store_id=None) -> list[dict]:
     """Stock on hand against forecast demand, for each product and store."""
-    end = session.scalar(select(ForecastRun.data_through).order_by(ForecastRun.run_id.desc()).limit(1))
-    if end is None:
+    latest = latest_run(session)
+    if latest is None:
         return []
+    end = latest.data_through
 
     query = (
         select(
@@ -304,11 +365,15 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
         buffer = sum((p90 - p50) ** 2 for p50, p90 in days) ** 0.5
         return expected, expected + buffer
 
+    factors = adjustment_factors(session)
     rows = []
     for store, product, group, inventory, sold, ordered in session.execute(query):
         days = ahead.get((store, product))
         if not days:
             continue
+        factor = factors.get(group, 1.0)
+        model_demand = sum(p50 for p50, _ in days[:lead_time])
+        days = [(p50 * factor, p90 * factor) for p50, p90 in days]
         # Stock left after the last day, plus what was ordered that day.
         available = max(0, inventory - sold) + ordered
         expected, reorder_point = need(days[:lead_time])
@@ -326,6 +391,8 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
             "category": group,
             "available": available,
             "lead_time_demand": round(expected),
+            "model_lead_time_demand": round(model_demand),
+            "adjustment_percent": round((factor - 1) * 100, 1),
             "reorder_point": math.ceil(reorder_point),
             "order_quantity": math.ceil(target - available) if status != "OK" else 0,
             "days_of_cover": round(available / daily, 1) if daily > 0 else None,

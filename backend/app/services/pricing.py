@@ -8,6 +8,7 @@ from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
 from ..models import Forecast, PriceRecommendation, Product, SalesRecord
+from . import forecast
 
 MARGIN_FLOOR = 0.25      # keep at least this share of the price as profit
 MAX_CHANGE = 0.20        # never move a price further than this in one step
@@ -137,6 +138,12 @@ def run(session: Session) -> None:
     competitor = latest.groupby("product_id")["competitor_price"].mean()
 
     rows, now = [], datetime.now(timezone.utc)
+    factors = forecast.adjustment_factors(session)
+    # A decision still stands if the same change is recommended again.
+    decided = {
+        (r.product_id, r.current_price, r.recommended_price): r.status
+        for r in session.scalars(select(PriceRecommendation))
+    }
     for p in session.scalars(select(Product)):
         e = elasticity.get(p.category)
         # A positive or missing elasticity gives no sensible basis for a price.
@@ -144,12 +151,13 @@ def run(session: Session) -> None:
             continue
         result = recommend(
             p.current_price, p.unit_cost, float(competitor[p.product_id]), e,
-            demand[p.product_id], p.current_stock,
+            demand[p.product_id] * factors.get(p.category, 1), p.current_stock,
         )
         rows.append({
             "product_id": p.product_id, "generated_at": now, "current_price": p.current_price,
             "competitor_price": round(float(competitor[p.product_id]), 2), "elasticity": e,
-            "status": "pending", **result,
+            "status": decided.get((p.product_id, p.current_price, result["recommended_price"]), "pending"),
+            **result,
         })
     if not rows:
         raise PricingError("Prices have not varied enough to estimate how demand responds to them.")

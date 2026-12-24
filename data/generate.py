@@ -26,7 +26,7 @@ WEEKDAY = [0.90, 0.88, 0.92, 0.97, 1.10, 1.25, 1.15]  # Monday first
 COLUMNS = [
     "Date", "Store ID", "Product ID", "Category", "Region", "Inventory Level",
     "Units Sold", "Units Ordered", "Demand Forecast", "Price", "Discount",
-    "Weather Condition", "Holiday/Promotion", "Competitor Pricing", "Seasonality",
+    "Weather Condition", "Holiday/Promotion", "Competitor Pricing", "Seasonality", "Unit Cost",
 ]
 
 
@@ -47,6 +47,11 @@ def generate(path: Path, days: int = 731, seed: int = 42) -> int:
             "units": units * rng.uniform(0.7, 1.3),
             "peak": rng.uniform(0, 365),
         })
+
+    # A separate generator, so that adding costs leaves all the other numbers as they were.
+    cost_rng = random.Random(seed + 1)
+    for p in products:
+        p["cost"] = round(p["price"] * cost_rng.uniform(0.45, 0.75), 2)
 
     start = date(2022, 1, 1)
     store_size = {s: rng.uniform(0.75, 1.25) for s, _ in STORES}
@@ -95,7 +100,7 @@ def generate(path: Path, days: int = 731, seed: int = 42) -> int:
                         day.isoformat(), store, p["id"], p["category"], region, inventory,
                         sold, ordered, round(expected * rng.lognormvariate(0, 0.1), 2), price,
                         discount, weather, promo, round(price * rng.uniform(0.92, 1.08), 2),
-                        season(day),
+                        season(day), p["cost"],
                     ])
                     rows += 1
     return rows

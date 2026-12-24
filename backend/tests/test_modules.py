@@ -2,7 +2,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import generate
+from app.db import SessionLocal
 from app.main import app
+from app.models import ForecastRun, SalesRecord
 from app.services import agent, gemini, news, pricing
 
 
@@ -80,3 +82,52 @@ def test_every_tool_runs(client):
             assert "error" not in agent.call(session, name, {})
         assert "error" in agent.call(session, "get_news", {"nonsense": 1})
         assert "error" in agent.call(session, "delete_everything", {})
+
+
+def test_adjustments_change_the_numbers(client):
+    def read():
+        points = client.get("/api/forecast", params={"category": "Toys"}).json()["forecast"]
+        rows = client.get("/api/forecast/reorder", params={"category": "Toys"}).json()
+        return sum(p["p50"] for p in points), sum(p["adjusted"] for p in points), rows
+
+    model, adjusted, before = read()
+    assert adjusted == pytest.approx(model, abs=1)
+    client.post("/api/news/adjustments", json={"category": "Toys", "percent": 50})
+    _, adjusted, after = read()
+    assert adjusted == pytest.approx(model * 1.5, abs=2)
+    assert sum(r["lead_time_demand"] for r in after) > sum(r["lead_time_demand"] for r in before)
+    assert after[0]["adjustment_percent"] == 50
+    with SessionLocal() as session:
+        told = agent.call(session, "get_forecast", {"category": "Toys"})
+    assert told["expected_units"]["Toys"] > told["model_units_before_manager_adjustments"]["Toys"]
+
+    for row in client.get("/api/news").json()["adjustments"]:
+        client.delete(f"/api/news/adjustments/{row['adjustment_id']}")
+
+
+def test_decisions_and_runs_are_kept(client):
+    client.post("/api/pricing/run")
+    first = client.get("/api/pricing").json()["recommendations"][0]
+    client.patch(f"/api/pricing/{first['rec_id']}", json={"status": "accepted"})
+
+    client.post("/api/pricing/run")
+    again = {r["product_id"]: r for r in client.get("/api/pricing").json()["recommendations"]}
+    assert again[first["product_id"]]["status"] == "accepted"
+
+    with SessionLocal() as session:
+        runs = session.query(ForecastRun).count()
+        data = session.query(SalesRecord).count()
+    assert data and runs
+
+    # Replacing the data clears the forecast but not the records.
+    lines = ["Date,Store ID,Product ID,Category,Region,Inventory Level,Units Sold,Units Ordered,"
+             "Price,Discount,Competitor Pricing,Weather Condition,Holiday/Promotion,Seasonality",
+             "2022-01-01,S001,P0001,Toys,North,10,5,0,10,0,10,Sunny,0,Winter"]
+    result = client.post("/api/import", files={"file": ("k.csv", "\n".join(lines).encode())}).json()
+    assert "assumed" in result["warnings"][0]
+    assert client.get("/api/products").json()[0]["unit_cost"] == 6
+    assert client.get("/api/forecast").json()["run"] is None
+    assert client.get("/api/forecast/reorder").json() == []
+    assert client.get("/api/pricing").json()["decisions"][0]["status"] == "accepted"
+    with SessionLocal() as session:
+        assert session.query(ForecastRun).count() == runs

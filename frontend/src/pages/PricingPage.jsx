@@ -121,8 +121,8 @@ export default function PricingPage({ role }) {
           </table>
           <p className="muted">
             Limits: at least {rules.margin_floor * 100}% margin, at most {rules.max_change * 100}% change,
-            within {rules.competitor_band * 100}% of the competitor. Unit cost is assumed. Gains are model
-            estimates. Accepting records your decision; it does not change any price.
+            within {rules.competitor_band * 100}% of the competitor. Unit cost comes from your data, or is assumed
+            to be 60% of price if the file had none. Gains are model estimates. Accepting records your decision; it does not change any price.
           </p>
         </section>
       )}

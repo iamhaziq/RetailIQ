@@ -88,13 +88,14 @@ advance, so the estimates can be checked against it. It shows that the software 
 nothing about accuracy in real shops.
 
 On this data, in rolling tests over the last 112 days, forecast error (WAPE) per product and store
-was about 15%, against about 39% for "same day last week". That figure assumes future prices are
-known. The live forecast assumes prices stay unchanged, so real error is higher if they change.
+was about 15% for LightGBM, 16% for a simple Ridge regression and 39% for "same day last week".
+Those figures assume future prices are known. The live forecast assumes prices stay unchanged, and
+tested that way the error is 26% to 32%, because the sample prices change every week.
 
 ## Limitations
 
-- Unit cost is not in the data and is assumed to be 60% of price, which strongly affects
-  recommended prices.
+- A CSV without the optional `Unit Cost` column has cost assumed to be 60% of price, which
+  strongly affects recommended prices.
 - Forecasts leave out weather, which is not known in advance.
 - News ratings are made by AI from headlines only.
 - Meant to run on your own computer. It has no HTTPS, password reset or database migrations.

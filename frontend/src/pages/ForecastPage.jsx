@@ -46,6 +46,9 @@ function ChartTooltip({ active, payload }) {
       {point.p50 != null && point.actual == null && (
         <>
           <div>Forecast: {count(point.p50)}</div>
+          {point.adjusted != null && point.adjusted !== point.p50 && (
+            <div>With your adjustments: {count(point.adjusted)}</div>
+          )}
           <div className="muted">Likely range: {count(point.p10)} to {count(point.p90)}</div>
         </>
       )}
@@ -107,6 +110,10 @@ export default function ForecastPage({ role }) {
   points.push(...(data?.forecast ?? []).map((f) => ({ ...f, range: [f.p10, f.p90] })));
   const total = (data?.forecast ?? []).reduce((sum, f) => sum + f.p50, 0);
 
+  const adjustedTotal = (data?.forecast ?? []).reduce((sum, f) => sum + (f.adjusted ?? f.p50), 0);
+  const adjusted = Math.round(adjustedTotal) !== Math.round(total);
+  const optional = (value) => (value == null ? "–" : percent(value));
+
   return (
     <main>
       <header>
@@ -135,8 +142,11 @@ export default function ForecastPage({ role }) {
           </div>
 
           <div className="tiles">
-            <Tile label={`Expected sales, next ${filters.horizon} days`} value={count(total)} note="units" />
+            <Tile label={`Expected sales, next ${filters.horizon} days`} value={count(adjusted ? adjustedTotal : total)}
+              note={adjusted ? `units with your adjustments (model: ${count(total)})` : "units"} />
             <Tile label="Model error (WAPE)" value={percent(accuracy.model_wape)} note="when prices are known in advance" />
+            <Tile label="Error if prices unknown" value={optional(accuracy.model_wape_unchanged)}
+              note={accuracy.model_wape_unchanged == null ? "retrain to measure" : "assuming prices stay as they are"} />
             <Tile label="Seasonal-naive error" value={percent(accuracy.naive_wape)} note="“same day last week” baseline" />
             <Tile label="Range hit rate" value={percent(data.coverage)} note="in past tests, target 80%" />
           </div>
@@ -146,7 +156,7 @@ export default function ForecastPage({ role }) {
             .map((a) => (
               <p className="card soon" key={a.adjustment_id}>
                 ● Your adjustment: {a.category} {a.percent > 0 ? "+" : ""}{a.percent}%{a.note && ` (${a.note})`}.
-                It is not included in the figures on this page.
+                The chart’s range and the accuracy figures are for the model alone.
               </p>
             ))}
 
@@ -162,6 +172,9 @@ export default function ForecastPage({ role }) {
                 <Area dataKey="range" name="Likely range (80%)" stroke="none" fill="var(--forecast)" fillOpacity={0.18} isAnimationActive={false} />
                 <Line dataKey="actual" name="Sold" stroke="var(--actual)" strokeWidth={2} dot={false} isAnimationActive={false} />
                 <Line dataKey="p50" name="Forecast" stroke="var(--forecast)" strokeWidth={2} dot={false} isAnimationActive={false} />
+                {adjusted && (
+                  <Line dataKey="adjusted" name="With your adjustments" stroke="var(--forecast)" strokeWidth={2} strokeDasharray="5 4" dot={false} isAnimationActive={false} />
+                )}
               </ComposedChart>
             </ResponsiveContainer>
             <p className="muted">
@@ -172,10 +185,10 @@ export default function ForecastPage({ role }) {
             <details>
               <summary>Show forecast as a table</summary>
               <table>
-                <thead><tr><th>Date</th><th>Low</th><th>Forecast</th><th>High</th></tr></thead>
+                <thead><tr><th>Date</th><th>Low</th><th>Forecast</th><th>High</th>{adjusted && <th>Adjusted</th>}</tr></thead>
                 <tbody>
                   {data.forecast.map((f) => (
-                    <tr key={f.date}><td>{shortDate(f.date)}</td><td>{count(f.p10)}</td><td>{count(f.p50)}</td><td>{count(f.p90)}</td></tr>
+                    <tr key={f.date}><td>{shortDate(f.date)}</td><td>{count(f.p10)}</td><td>{count(f.p50)}</td><td>{count(f.p90)}</td>{adjusted && <td>{count(f.adjusted)}</td>}</tr>
                   ))}
                 </tbody>
               </table>
@@ -189,13 +202,18 @@ export default function ForecastPage({ role }) {
             <h2>Accuracy over the last {run.metrics.test_days} days</h2>
             <table>
               <thead>
-                <tr><th>Days ahead</th><th>Model</th><th>Seasonal-naive</th><th>Model, category totals</th><th>Seasonal-naive, category totals</th></tr>
+                <tr>
+                  <th>Days ahead</th><th>LightGBM</th><th>Ridge regression</th><th>Seasonal-naive</th>
+                  <th>LightGBM, prices unknown</th><th>Ridge, prices unknown</th>
+                  <th>LightGBM, category totals</th><th>Ridge, category totals</th><th>Seasonal-naive, category totals</th>
+                </tr>
               </thead>
               <tbody>
                 {run.metrics.horizons.map((h) => (
                   <tr key={h.horizon}>
-                    <td>{h.horizon}</td><td>{percent(h.model_wape)}</td><td>{percent(h.naive_wape)}</td>
-                    <td>{percent(h.category_model_wape)}</td><td>{percent(h.category_naive_wape)}</td>
+                    <td>{h.horizon}</td><td>{percent(h.model_wape)}</td><td>{optional(h.ridge_wape)}</td><td>{percent(h.naive_wape)}</td>
+                    <td>{optional(h.model_wape_unchanged)}</td><td>{optional(h.ridge_wape_unchanged)}</td>
+                    <td>{percent(h.category_model_wape)}</td><td>{optional(h.category_ridge_wape)}</td><td>{percent(h.category_naive_wape)}</td>
                   </tr>
                 ))}
               </tbody>

@@ -23,6 +23,8 @@ def test_train_then_read(client):
     assert [h["horizon"] for h in metrics["horizons"]] == [7, 14, 28]
     for h in metrics["horizons"]:
         assert h["model_wape"] < h["naive_wape"]
+        assert h["ridge_wape"] < h["naive_wape"]
+        assert h["model_wape"] < h["model_wape_unchanged"]  # not knowing prices costs accuracy
 
     for params in [{}, {"category": "Toys"}, {"product_id": "P0001", "store_id": "S001"}]:
         body = client.get("/api/forecast", params={"horizon": 7, **params}).json()

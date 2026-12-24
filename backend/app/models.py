@@ -81,6 +81,20 @@ class PriceRecommendation(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
 
 
+class PriceDecision(Base):
+    """Every accept, dismiss or undo, kept when prices are recalculated or data replaced."""
+
+    __tablename__ = "price_decisions"
+
+    decision_id: Mapped[int] = mapped_column(primary_key=True)
+    decided_at: Mapped[datetime]
+    username: Mapped[str] = mapped_column(String(100))
+    product_id: Mapped[str] = mapped_column(String(20))  # no foreign key: products can be replaced
+    current_price: Mapped[float]
+    recommended_price: Mapped[float]
+    status: Mapped[str] = mapped_column(String(20))
+
+
 class NewsArticle(Base):
     __tablename__ = "news_articles"
 
