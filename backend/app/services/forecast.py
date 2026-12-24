@@ -17,7 +17,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler
-from sqlalchemy import delete, insert, select
+from sqlalchemy import and_, delete, func, insert, select
 from sqlalchemy.orm import Session
 
 from ..models import (
@@ -29,6 +29,7 @@ MAX_AHEAD = max(HORIZONS)
 QUANTILES = {"p10": 0.1, "p50": 0.5, "p90": 0.9}
 FOLDS = 4
 MIN_HISTORY = 120  # days needed before the first backtest window
+STOPPED_AFTER = 56  # days without a sale before a product is taken to be discontinued
 SERIES = ["store_id", "product_id"]
 CATEGORICAL = ["store", "product", "category", "weekday", "month"]
 # The ways forecasts can be added up, each needing its own range.
@@ -49,6 +50,7 @@ def load_sales(session: Session) -> pd.DataFrame:
     columns = [
         "sale_date", "store_id", "product_id", "category", "units_sold",
         "selling_price", "discount", "is_promotional", "competitor_price",
+        "inventory_level", "units_ordered",
     ]
     query = select(*(getattr(SalesRecord, c) for c in columns))
     frame = pd.DataFrame(session.execute(query).all(), columns=columns)
@@ -57,24 +59,52 @@ def load_sales(session: Session) -> pd.DataFrame:
 
 
 def prepare(sales: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """One wide table (days x series) per measure, with no gaps in the calendar."""
+    """One wide table (days x series) per measure, with no gaps in the calendar.
+
+    Units are what people wanted to buy, or blank where that is unknown.
+    """
     days = pd.date_range(sales["sale_date"].min(), sales["sale_date"].max())
     wide = {
         name: sales.pivot(index="sale_date", columns=SERIES, values=name).reindex(days)
-        for name in ["units_sold", "selling_price", "discount", "is_promotional", "competitor_price"]
+        for name in [
+            "units_sold", "selling_price", "discount", "is_promotional", "competitor_price",
+            "inventory_level", "units_ordered",
+        ]
     }
     for name in ["selling_price", "competitor_price"]:
         wide[name] = wide[name].astype(float).ffill()
-    for name in ["units_sold", "discount", "is_promotional"]:
+    for name in ["units_sold", "discount", "is_promotional", "inventory_level", "units_ordered"]:
         wide[name] = wide[name].astype(float)
 
-    units, price = wide["units_sold"], wide["selling_price"]
+    sold, inventory = wide["units_sold"], wide.pop("inventory_level")
+    # A day with no row is a day with no sales, if the store was open (it has other
+    # rows that day), the product had started, and there was stock to sell.
+    left = (inventory - sold + wide.pop("units_ordered")).ffill()
+    store_open = sold.notna().T.groupby(level="store_id").transform("any").T
+    missing = sold.isna() & store_open & (left > 0)
+    for name in ["units_sold", "discount", "is_promotional"]:
+        wide[name] = wide[name].mask(missing, 0.0)
+    # Selling everything only shows that demand was at least that high.
+    units = wide["units_sold"].mask(sold >= inventory)
+    # A discontinued product's silence says nothing about demand either.
+    for column in units.columns[~active(sold)]:
+        last_sale = sold[column][sold[column] > 0].last_valid_index()
+        units.loc[units.index > (last_sale or units.index[0]), column] = np.nan
+    wide["units_sold"] = units
+
+    price = wide["selling_price"]
     wide["mean7"] = units.rolling(7, min_periods=1).mean()
     wide["mean28"] = units.rolling(28, min_periods=1).mean()
     wide["usual_price"] = price.rolling(56, min_periods=1).mean()
     # Average of this weekday over the last four weeks, ending on this day.
-    wide["weekday4"] = sum(units.shift(7 * k) for k in range(4)) / 4
+    weeks = [units.shift(7 * k) for k in range(4)]
+    wide["weekday4"] = sum(w.fillna(0) for w in weeks) / sum(w.notna() for w in weeks)
     return wide
+
+
+def active(sold: pd.DataFrame) -> np.ndarray:
+    """Which series have sold something recently enough to still be on sale."""
+    return (sold.iloc[-STOPPED_AFTER:] > 0).any().to_numpy()
 
 
 def features(wide, info, origin: np.ndarray, series: np.ndarray, ahead: np.ndarray, plan: dict) -> pd.DataFrame:
@@ -217,7 +247,7 @@ def backtest(wide, info) -> pd.DataFrame:
             "store": info["store"][series],
             "product": info["product"][series],
             "actual": units[o + ahead, series],
-            "naive": x["same_weekday"],
+            "naive": x["same_weekday"].fillna(x["mean28"]),
             **predict(models, x),
             "ridge": predict_ridge(ridge, x),
             "p50_unchanged": predict(models, blind)["p50"],
@@ -280,6 +310,11 @@ def run(session: Session) -> dict:
     sales = load_sales(session)
     if sales.empty:
         raise NotEnoughData("Import sales data first.")
+    if (sales["units_sold"] >= sales["inventory_level"]).mean() > 0.8:
+        raise NotEnoughData(
+            "Almost every row sold all its stock, so demand cannot be seen. "
+            "Check that Inventory Level is the stock at the start of the day."
+        )
     wide = prepare(sales)
     info = series_info(sales, wide["units_sold"].columns)
     metrics = evaluate(backtest(wide, info))
@@ -287,6 +322,12 @@ def run(session: Session) -> dict:
     last = len(wide["units_sold"]) - 1
     models = train(*training_table(wide, info, last))
     origin, series, ahead = window(wide, last)
+    # Discontinued products get no forecast, so no reorder or price either.
+    sold = sales.pivot(index="sale_date", columns=SERIES, values="units_sold")
+    keep = active(sold.reindex(wide["units_sold"].index))[series]
+    if not keep.any():
+        raise NotEnoughData(f"Nothing has sold in the last {STOPPED_AFTER} days of the data.")
+    origin, series, ahead = origin[keep], series[keep], ahead[keep]
     plan = unchanged_plan(wide, origin, series)
     predicted = predict(models, features(wide, info, origin, series, ahead, plan))
 
@@ -335,15 +376,23 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
     latest = latest_run(session)
     if latest is None:
         return []
-    end = latest.data_through
-
+    # Each item's last row, which may be before the last day of the data.
+    last_row = (
+        select(SalesRecord.store_id, SalesRecord.product_id, func.max(SalesRecord.sale_date).label("day"))
+        .group_by(SalesRecord.store_id, SalesRecord.product_id)
+        .subquery()
+    )
     query = (
         select(
             SalesRecord.store_id, SalesRecord.product_id, Product.category,
             SalesRecord.inventory_level, SalesRecord.units_sold, SalesRecord.units_ordered,
         )
         .join(Product, Product.product_id == SalesRecord.product_id)
-        .where(SalesRecord.sale_date == end)
+        .join(last_row, and_(
+            last_row.c.store_id == SalesRecord.store_id,
+            last_row.c.product_id == SalesRecord.product_id,
+            last_row.c.day == SalesRecord.sale_date,
+        ))
     )
     for column, value in [
         (Product.category, category), (SalesRecord.product_id, product_id), (SalesRecord.store_id, store_id),
@@ -374,7 +423,7 @@ def reorder(session: Session, lead_time: int, category=None, product_id=None, st
         factor = factors.get(group, 1.0)
         model_demand = sum(p50 for p50, _ in days[:lead_time])
         days = [(p50 * factor, p90 * factor) for p50, p90 in days]
-        # Stock left after the last day, plus what was ordered that day.
+        # Stock left after its last row, plus what was ordered that day.
         available = max(0, inventory - sold) + ordered
         expected, reorder_point = need(days[:lead_time])
         target = need(days[: lead_time + REVIEW_DAYS])[1]

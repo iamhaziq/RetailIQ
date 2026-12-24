@@ -7,7 +7,7 @@ import pandas as pd
 from sqlalchemy import delete, insert, select
 from sqlalchemy.orm import Session
 
-from ..models import Forecast, PriceRecommendation, Product, SalesRecord
+from ..models import Forecast, PriceDecision, PriceRecommendation, Product, SalesRecord
 from . import forecast
 
 MARGIN_FLOOR = 0.25      # keep at least this share of the price as profit
@@ -134,15 +134,16 @@ def run(session: Session) -> None:
         raise PricingError("Train the forecast first: prices are based on forecast demand.")
 
     elasticity = {r["category"]: r["baseline"]["value"] for r in estimate(sales)}
-    latest = sales[sales["sale_date"] == sales["sale_date"].max()]
+    latest = sales.sort_values("sale_date").groupby(["store_id", "product_id"]).tail(1)
     competitor = latest.groupby("product_id")["competitor_price"].mean()
 
     rows, now = [], datetime.now(timezone.utc)
     factors = forecast.adjustment_factors(session)
-    # A decision still stands if the same change is recommended again.
+    # A decision still stands if the same change is recommended again. It is read from
+    # the history, since retraining the forecast clears the recommendations.
     decided = {
-        (r.product_id, r.current_price, r.recommended_price): r.status
-        for r in session.scalars(select(PriceRecommendation))
+        (d.product_id, d.current_price, d.recommended_price): d.status
+        for d in session.scalars(select(PriceDecision).order_by(PriceDecision.decision_id))
     }
     for p in session.scalars(select(Product)):
         e = elasticity.get(p.category)

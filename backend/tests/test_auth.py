@@ -1,16 +1,21 @@
+import re
 from datetime import datetime, timedelta, timezone
 
 import jwt
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app import users
 from app.db import SessionLocal
 from app.main import app
+from app.models import User
+from app.routes import assistant, data, forecast, news, pricing
 from app.routes.auth import failures
 from app.services import auth
 
 PASSWORD = "test-only-password"
+OPEN_TO_ALL = ("/api/assistant",)  # asking a question changes no business data
 
 
 @pytest.fixture
@@ -45,18 +50,49 @@ def test_everything_needs_a_login(client):
     assert client.get("/api/summary", headers={"Authorization": f"Bearer {expired}"}).status_code == 401
 
 
+ROUTES = [r for module in (assistant, data, forecast, news, pricing) for r in module.router.routes]
+
+# Every route that changes something, and who besides the admin may use it.
+CHANGES = [
+    ("POST", "/api/import", None),
+    ("POST", "/api/forecast/run", auth.INVENTORY),
+    ("POST", "/api/pricing/run", auth.PURCHASING),
+    ("PATCH", "/api/pricing/1", auth.PURCHASING),
+    ("POST", "/api/news/refresh", auth.PURCHASING),
+    ("POST", "/api/news/adjustments", auth.PURCHASING),
+    ("DELETE", "/api/news/adjustments/1", auth.PURCHASING),
+]
+
+
 def test_roles(client):
-    inventory, purchasing = header(client, auth.INVENTORY), header(client, auth.PURCHASING)
+    """Checks the permission alone, without running the slow or external work behind it."""
+    listed = {(method, path.replace("/1", "/{}")) for method, path, _ in CHANGES}
+    actual = {
+        (method, re.sub(r"\{\w+\}", "{}", route.path))
+        for route in ROUTES if route.path not in OPEN_TO_ALL
+        for method in route.methods - {"GET", "HEAD"}
+    }
+    assert actual == listed  # a new route must be added to the table above
+
+    for method, path, owner in CHANGES:
+        route = next(
+            r for r in ROUTES
+            if method in r.methods and re.fullmatch(re.sub(r"\{\w+\}", r"\\d+", r.path), path)
+        )
+        checks = [d.call for d in route.dependant.dependencies if d.call.__name__ == "check"]
+        assert len(checks) == 1, path
+        for role in auth.ROLES:
+            if role in (auth.ADMIN, owner):
+                checks[0](User(role=role))
+            else:
+                with pytest.raises(HTTPException) as refused:
+                    checks[0](User(role=role))
+                assert refused.value.status_code == 403, (role, path)
+
+    inventory = header(client, auth.INVENTORY)
     assert client.get("/api/summary", headers=inventory).status_code == 200
-    assert client.get("/api/auth/me", headers=purchasing).json()["role"] == auth.PURCHASING
-    for who in (inventory, purchasing):
-        assert client.post("/api/import", headers=who, files={"file": ("a.csv", b"x")}).status_code == 403
-    assert client.post("/api/forecast/run", headers=purchasing).status_code == 403
-    assert client.post("/api/pricing/run", headers=inventory).status_code == 403
-    assert client.post("/api/news/refresh", headers=inventory).status_code == 403
-    assert client.delete("/api/news/adjustments/1", headers=inventory).status_code == 403
-    admin = header(client, auth.ADMIN)
-    assert client.post("/api/import", headers=admin, files={"file": ("a.csv", b"x")}).status_code == 422
+    assert client.get("/api/auth/me", headers=inventory).json()["role"] == auth.INVENTORY
+    assert client.post("/api/pricing/run", headers=inventory).status_code == 403  # over HTTP too
 
 
 def test_wrong_passwords_lock_the_name(client):

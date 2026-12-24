@@ -4,12 +4,13 @@ import csv
 import io
 import math
 from collections import Counter, defaultdict
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import delete, insert
 from sqlalchemy.orm import Session
 
 from ..models import Forecast, PriceRecommendation, Product, SalesRecord
+from .forecast import STOPPED_AFTER
 
 # "Unit Cost" is optional. Where it is missing, cost is assumed to be this share of price.
 ASSUMED_COST_RATIO = 0.6
@@ -126,13 +127,16 @@ def load(session: Session, rows: list[dict]) -> dict:
     for row in rows:
         by_product[row["product_id"]].append(row)
 
-    products, mixed, assumed = [], [], 0
+    products, mixed, assumed, stopped = [], [], 0, 0
+    cutoff = max(r["sale_date"] for r in rows) - timedelta(days=STOPPED_AFTER)
     for product_id, records in sorted(by_product.items()):
         categories = Counter(r["category"] for r in records)
         if len(categories) > 1:
             mixed.append(product_id)
-        latest_date = max(r["sale_date"] for r in records)
-        latest = [r for r in records if r["sale_date"] == latest_date]
+        if not any(r["units_sold"] and r["sale_date"] > cutoff for r in records):
+            stopped += 1
+        # Each store's last row: a store may have none on the latest day.
+        latest = list({r["store_id"]: r for r in sorted(records, key=lambda r: r["sale_date"])}.values())
         price = round(sum(r["selling_price"] for r in latest) / len(latest), 2)
         costs = [r["unit_cost"] for r in latest if r.get("unit_cost")]
         if not costs:
@@ -143,7 +147,7 @@ def load(session: Session, rows: list[dict]) -> dict:
             "product_name": product_id,
             "category": categories.most_common(1)[0][0],
             "current_price": price,
-            # Stock left at the end of the last day, across all stores.
+            # Stock left after each store's last row.
             "current_stock": sum(max(0, r["inventory_level"] - r["units_sold"]) for r in latest),
             "unit_cost": round(cost, 2),
         })
@@ -164,6 +168,11 @@ def load(session: Session, rows: list[dict]) -> dict:
         warnings.append(
             f"{len(mixed)} products appear under more than one category. "
             "Category results for this file will not be reliable."
+        )
+    if stopped:
+        warnings.append(
+            f"{stopped} products have not sold in the last {STOPPED_AFTER} days of the data. "
+            "They are treated as discontinued: no forecast, reorder or price for them."
         )
     if assumed:
         warnings.append(

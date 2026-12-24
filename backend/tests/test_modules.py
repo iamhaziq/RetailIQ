@@ -114,6 +114,12 @@ def test_decisions_and_runs_are_kept(client):
     again = {r["product_id"]: r for r in client.get("/api/pricing").json()["recommendations"]}
     assert again[first["product_id"]]["status"] == "accepted"
 
+    # The inventory manager retraining must not undo the purchasing manager's decision.
+    client.post("/api/forecast/run")
+    client.post("/api/pricing/run")
+    again = {r["product_id"]: r for r in client.get("/api/pricing").json()["recommendations"]}
+    assert again[first["product_id"]]["status"] == "accepted"
+
     with SessionLocal() as session:
         runs = session.query(ForecastRun).count()
         data = session.query(SalesRecord).count()
